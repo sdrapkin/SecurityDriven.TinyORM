@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
 	<PropertyGroup>
-		<TargetFrameworks>net48;net6.0;net7.0;net8.0;net9.0</TargetFrameworks>
+		<TargetFrameworks>net10.0;net11.0</TargetFrameworks>
 		<IsPackable>false</IsPackable>
 		<ApplicationIcon />
 		<OutputType>Library</OutputType>
@@ -9,14 +9,11 @@
 	</PropertyGroup>
 
 	<ItemGroup>
-		<PackageReference Include="Microsoft.Data.SqlClient" Version="5.2.2" />
-		<PackageReference Include="Microsoft.Extensions.Configuration" Version="9.0.2" />
-		<PackageReference Include="Microsoft.Extensions.Configuration.Xml" Version="9.0.2" />
-		<PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.13.0" />
-		<PackageReference Include="MSTest.TestAdapter" Version="3.8.0" />
-		<PackageReference Include="MSTest.TestFramework" Version="3.8.0" />
-		<PackageReference Include="System.Configuration.ConfigurationManager" Version="9.0.2" />
-		<PackageReference Include="Microsoft.CSharp" Version="4.7.0" />
+		<PackageReference Include="Microsoft.Extensions.Configuration" Version="11.0.1" />
+		<PackageReference Include="Microsoft.Extensions.Configuration.Xml" Version="11.0.1" />
+		<PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+		<PackageReference Include="MSTest.TestAdapter" Version="4.5.3" />
+		<PackageReference Include="MSTest.TestFramework" Version="4.5.3" />
 	</ItemGroup>
 
 	<ItemGroup>

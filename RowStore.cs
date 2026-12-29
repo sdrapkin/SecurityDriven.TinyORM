@@ -11,139 +11,151 @@ namespace SecurityDriven.TinyORM
 	#region struct RowStore
 	public struct RowStore : IReadOnlyDictionary<string, object>, IDynamicMetaObjectProvider, IEquatable<RowStore>
 	{
-		static FieldNotFound notFound = new FieldNotFound();
+		static readonly FieldNotFound notFound = new FieldNotFound();
 		public object[] RowValues;
 
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		internal RowStore(object[] rowValues) => this.RowValues = rowValues;
 
-		public ResultSetSchema Schema => (ResultSetSchema)this.RowValues[this.RowValues.Length - 1];
-
-		public IEnumerable<string> Keys => this.Schema.FieldNames;
-
-		public IEnumerable<object> Values => new ArraySegment<object>(this.RowValues, 0, this.RowValues.Length - 1);
-
-		public int Count => this.RowValues.Length - 1;
-
-		public object this[int i]
+		public readonly ResultSetSchema Schema
 		{
 			[MethodImpl(MethodImplOptions.AggressiveInlining)]
 			get
 			{
-				if (i == (this.RowValues.Length - 1)) ThrowIndexOutOfRangeException();
-				var result = this.RowValues[i];
-				return result == DBNull.Value ? null : result;
-
-				static void ThrowIndexOutOfRangeException() => throw new IndexOutOfRangeException("Index was outside the bounds of the array.");
+				var rowValues = this.RowValues;
+				return (ResultSetSchema)rowValues[rowValues.Length - 1];
 			}
-		}
+		}// Schema
 
-		public object this[string key]
+		public readonly IEnumerable<string> Keys
+		{
+			[MethodImpl(MethodImplOptions.AggressiveInlining)]
+			get { return this.Schema.FieldNames; }
+		}// Keys
+
+		public readonly IEnumerable<object> Values
+		{
+			[MethodImpl(MethodImplOptions.AggressiveInlining)]
+			get { return GetValuesIterator(this.RowValues); }
+		}// Values
+
+		public readonly int Count
 		{
 			[MethodImpl(MethodImplOptions.AggressiveInlining)]
 			get
 			{
-				if (!TryGetIndex(key, out var index))
+				var rowValues = this.RowValues;
+				return rowValues != null ? rowValues.Length - 1 : 0;
+			}
+		}// Count
+
+		public readonly object this[int i]
+		{
+			[MethodImpl(MethodImplOptions.AggressiveInlining)]
+			get
+			{
+				var rowValues = this.RowValues;
+				if ((uint)i >= (uint)(rowValues.Length - 1)) ThrowIndexOutOfRangeException();
+				var result = rowValues[i];
+				return object.ReferenceEquals(result, DBNull.Value) ? null : result;
+			}
+		}// this[int]
+
+		public readonly object this[string key]
+		{
+			[MethodImpl(MethodImplOptions.AggressiveInlining)]
+			get
+			{
+				var rowValues = this.RowValues;
+				if (!((ResultSetSchema)rowValues[rowValues.Length - 1]).FieldMap.TryGetValue(key, out var index))
 				{
 					return notFound;
 				}
-				var result = this.RowValues[index];
-				return result == DBNull.Value ? null : result;
+				var result = rowValues[index];
+				return object.ReferenceEquals(result, DBNull.Value) ? null : result;
 			}//get
 			[MethodImpl(MethodImplOptions.AggressiveInlining)]
 			set
 			{
-				if (!TryGetIndex(key, out var index))
+				var rowValues = this.RowValues;
+				if (!((ResultSetSchema)rowValues[rowValues.Length - 1]).FieldMap.TryGetValue(key, out var index))
 				{
-					ThrowArgumentException(key);
+					ThrowColumnNotFoundException(key);
 				}
-				this.RowValues[index] = value ?? DBNull.Value;
-
-				static void ThrowArgumentException(string arg) => throw new ArgumentException("\"" + arg + "\" column is not found.");
+				rowValues[index] = value ?? DBNull.Value;
 			}//set
-		}
+		}// this[string]
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		bool TryGetIndex(string key, out int index) => this.Schema.FieldMap.TryGetValue(key, out index);
+		public readonly Enumerator GetEnumerator() => new Enumerator(this.RowValues);
 
-		public IEnumerator<KeyValuePair<string, object>> GetEnumerator()
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		readonly IEnumerator<KeyValuePair<string, object>> IEnumerable<KeyValuePair<string, object>>.GetEnumerator() => new Enumerator(this.RowValues);
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		readonly System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => new Enumerator(this.RowValues);
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public readonly override string ToString() => string.Join(Environment.NewLine, this);
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public readonly override int GetHashCode() => this.RowValues?.GetHashCode() ?? 0;
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public readonly override bool Equals(object obj) => obj is RowStore rowStore && Equals(rowStore);
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public readonly bool Equals(RowStore other) => object.ReferenceEquals(this.RowValues, other.RowValues);
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public static bool operator ==(in RowStore rs1, in RowStore rs2) => object.ReferenceEquals(rs1.RowValues, rs2.RowValues);
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public static bool operator !=(in RowStore rs1, in RowStore rs2) => !object.ReferenceEquals(rs1.RowValues, rs2.RowValues);
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public readonly bool ContainsKey(string key) => this.Schema.FieldMap.ContainsKey(key);
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public readonly bool TryGetValue(string key, out object value)
 		{
-			var fieldNames = this.Schema.FieldNames;
 			var rowValues = this.RowValues;
-			for (int i = 0; i < fieldNames.Length; ++i)
-			{
-				yield return new KeyValuePair<string, object>(fieldNames[i], rowValues[i]);
-			}
-		}
-
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => this.GetEnumerator();
-
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public override string ToString() => string.Join(Environment.NewLine, this);
-
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public override int GetHashCode() => this.RowValues.GetHashCode();
-
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public override bool Equals(object obj) => obj is RowStore rowStore && Equals(rowStore);
-
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public bool Equals(RowStore other) => this.RowValues == other.RowValues;
-
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public static bool operator ==(in RowStore rs1, in RowStore rs2) => rs1.RowValues == rs2.RowValues;
-
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public static bool operator !=(in RowStore rs1, in RowStore rs2) => rs1.RowValues != rs2.RowValues;
-
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public bool ContainsKey(string key) => this.Schema.FieldMap.ContainsKey(key);
-
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public bool TryGetValue(string key, out object value)
-		{
-			if (!TryGetIndex(key, out var index))
+			if (!((ResultSetSchema)rowValues[rowValues.Length - 1]).FieldMap.TryGetValue(key, out var index))
 			{
 				value = notFound;
 				return false;
 			}
-			value = this.RowValues[index];
-			if (value == DBNull.Value)
-				value = null;
-
+			var result = rowValues[index];
+			value = object.ReferenceEquals(result, DBNull.Value) ? null : result;
 			return true;
-		}
+		}// TryGetValue()
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public DynamicMetaObject GetMetaObject(Expression parameter) => new RowStoreMetaObject(parameter, BindingRestrictions.Empty, this);
-
-		/// <summary>
-		/// Converts RowStore into an instance of T on a best-effort-match basis. Does not throw on any mismatches.
-		/// </summary>
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public T ToObject<T>() where T : class, new() => ToObject<T>(New<T>.Instance);
+		public readonly DynamicMetaObject GetMetaObject(Expression parameter) => new RowStoreMetaObject(parameter, BindingRestrictions.Empty, this);
 
 		/// <summary>
 		/// Converts RowStore into an instance of T on a best-effort-match basis. Does not throw on any mismatches.
 		/// </summary>
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public T ToObject<T>(Func<T> objectFactory) where T : class
+		public readonly T ToObject<T>() where T : class, new() => ToObject<T>(New<T>.Instance);
+
+		/// <summary>
+		/// Converts RowStore into an instance of T on a best-effort-match basis. Does not throw on any mismatches.
+		/// </summary>
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public readonly T ToObject<T>(Func<T> objectFactory) where T : class
 		{
-			var setters = ReflectionHelper_Setter<T>.Setters;
+			if (objectFactory == null) ThrowArgumentNullException(nameof(objectFactory));
+
+			var rowValues = this.RowValues;
+			var schema = (ResultSetSchema)rowValues[rowValues.Length - 1];
+			var slots = schema.GetSetterPlan<T>().Slots;
 			var result = objectFactory();
 
-			//var dbNullValue = DBNull.Value;
-			var fieldNames = this.Schema.FieldNames;
-			for (int i = 0; i < fieldNames.Length; ++i)
+			for (int i = 0; i < slots.Length; ++i)
 			{
-				if (setters.TryGetValue(fieldNames[i], out var setter))
-				{
-					var val = this.RowValues[i];
-
-					//if (val != dbNullValue)
-					setter(result, val);
-					//else setter(result, null);
-				}
+				ref readonly var slot = ref slots[i];
+				slot.Setter(result, rowValues[slot.ColumnIndex]);
 			}//for
 
 			return result;
@@ -153,38 +165,189 @@ namespace SecurityDriven.TinyORM
 		/// Converts RowStore into an instance of T, and checks existence of all required (non-optional) properties. Failed checks throw an exception.
 		/// </summary>
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public T ToCheckedObject<T>(string[] optionalProperties = null) where T : class, new() => ToCheckedObject<T>(New<T>.Instance, optionalProperties);
+		public readonly T ToCheckedObject<T>(string[] optionalProperties = null) where T : class, new() => ToCheckedObject<T>(New<T>.Instance, optionalProperties);
 
 		/// <summary>
 		/// Converts RowStore into an instance of T, and checks existence of all required (non-optional) properties. Failed checks throw an exception.
 		/// </summary>
-		public T ToCheckedObject<T>(Func<T> objectFactory, string[] optionalProperties = null) where T : class
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public readonly T ToCheckedObject<T>(Func<T> objectFactory, string[] optionalProperties = null) where T : class
 		{
-			var setters = ReflectionHelper_Setter<T>.Setters;
-			var settersEnumerator = setters.GetEnumerator();
-			var result = objectFactory();
-			HashSet<string> optionalPropertyHashSet = null;
+			if (objectFactory == null) ThrowArgumentNullException(nameof(objectFactory));
 
-			while (settersEnumerator.MoveNext())
+			var rowValues = this.RowValues;
+			var schema = (ResultSetSchema)rowValues[rowValues.Length - 1];
+			var plan = schema.GetSetterPlan<T>();
+
+			if (plan.AllPropertiesMatched)
 			{
-				var kvp = settersEnumerator.Current;
+				var slots = plan.Slots;
+				var result = objectFactory();
 
-				var val = this[kvp.Key];
-				if (val != notFound)
-					kvp.Value(result, val);
+				for (int i = 0; i < slots.Length; ++i)
+				{
+					ref readonly var slot = ref slots[i];
+					slot.Setter(result, rowValues[slot.ColumnIndex]);
+				}//for
+
+				return result;
+			}
+
+			return ToCheckedObjectSlow(schema, plan, objectFactory, optionalProperties);
+		}// ToCheckedObject<T>()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		readonly T ToCheckedObjectSlow<T>(ResultSetSchema schema, SetterPlan<T> plan, Func<T> objectFactory, string[] optionalProperties) where T : class
+		{
+			var checkedData = plan.GetCheckedData(schema);
+			var missingProperties = checkedData.MissingProperties;
+
+			if (missingProperties.Length > 0)
+			{
+				ValidateMissingProperties<T>(missingProperties, optionalProperties);
+			}
+
+			var rowValues = this.RowValues;
+			var slots = checkedData.Slots;
+			var result = objectFactory();
+
+			for (int i = 0; i < slots.Length; ++i)
+			{
+				ref readonly var slot = ref slots[i];
+				slot.Setter(result, rowValues[slot.ColumnIndex]);
+			}//for
+
+			return result;
+		}// ToCheckedObjectSlow<T>()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static void ValidateMissingProperties<T>(string[] missingProperties, string[] optionalProperties)
+		{
+			if (optionalProperties == null || optionalProperties.Length == 0)
+			{
+				ThrowMissingPropertyException(typeof(T), missingProperties[0]);
+			}
+
+			if (optionalProperties.Length <= 8)
+			{
+				for (int i = 0; i < missingProperties.Length; ++i)
+				{
+					string missing = missingProperties[i];
+					bool found = false;
+					for (int j = 0; j < optionalProperties.Length; ++j)
+					{
+						if (string.Equals(missing, optionalProperties[j], StringComparison.Ordinal))
+						{
+							found = true;
+							break;
+						}
+					}//for j
+					if (!found)
+					{
+						ThrowMissingPropertyException(typeof(T), missing);
+					}
+				}//for i
+				return;
+			}
+
+			var optionalPropertyHashSet = new HashSet<string>(optionalProperties, StringComparer.Ordinal);
+			for (int i = 0; i < missingProperties.Length; ++i)
+			{
+				if (!optionalPropertyHashSet.Contains(missingProperties[i]))
+				{
+					ThrowMissingPropertyException(typeof(T), missingProperties[i]);
+				}
+			}//for
+		}// ValidateMissingProperties<T>()
+
+		static IEnumerable<object> GetValuesIterator(object[] rowValues)
+		{
+			if (rowValues == null) return Util.ZeroLengthArray<object>.Value;
+			return IterateValues(rowValues);
+
+			static IEnumerable<object> IterateValues(object[] values)
+			{
+				int count = values.Length - 1;
+				for (int i = 0; i < count; ++i)
+				{
+					var val = values[i];
+					yield return object.ReferenceEquals(val, DBNull.Value) ? null : val;
+				}//for
+			}// IterateValues()
+		}// GetValuesIterator()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static void ThrowIndexOutOfRangeException() => throw new IndexOutOfRangeException("Index was outside the bounds of the array.");
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static void ThrowColumnNotFoundException(string arg) => throw new ArgumentException("\"" + arg + "\" column is not found.");
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static void ThrowArgumentNullException(string paramName) => throw new ArgumentNullException(paramName);
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static void ThrowMissingPropertyException(Type targetType, string propertyName) =>
+			throw new Exception(string.Format("RowStore has no match for class [{0}] property [{1}].", targetType, propertyName));
+
+		#region struct Enumerator
+		public struct Enumerator : IEnumerator<KeyValuePair<string, object>>
+		{
+			readonly string[] fieldNames;
+			readonly object[] rowValues;
+			int index;
+			KeyValuePair<string, object> current;
+
+			[MethodImpl(MethodImplOptions.AggressiveInlining)]
+			internal Enumerator(object[] rowValues)
+			{
+				if (rowValues != null)
+				{
+					this.rowValues = rowValues;
+					this.fieldNames = ((ResultSetSchema)rowValues[rowValues.Length - 1]).FieldNames;
+				}
 				else
 				{
-					if (optionalPropertyHashSet == null)
-					{
-						if (optionalProperties == null || optionalProperties.Length == 0) goto THROW;
-						optionalPropertyHashSet = new HashSet<string>(optionalProperties, StringComparer.Ordinal);
-					}
-					if (optionalPropertyHashSet.Contains(kvp.Key)) { continue; }
-				THROW: throw new Exception(string.Format("RowStore has no match for class [{0}] property [{1}].", typeof(T), kvp.Key));
+					this.rowValues = null;
+					this.fieldNames = Util.ZeroLengthArray<string>.Value;
 				}
-			}//while
-			return result;
-		}// ToCheckedObject<T>()
+				this.index = 0;
+				this.current = default;
+			}//ctor
+
+			[MethodImpl(MethodImplOptions.AggressiveInlining)]
+			public bool MoveNext()
+			{
+				int i = this.index;
+				var names = this.fieldNames;
+				if ((uint)i < (uint)names.Length)
+				{
+					var val = this.rowValues[i];
+					this.current = new KeyValuePair<string, object>(names[i], object.ReferenceEquals(val, DBNull.Value) ? null : val);
+					this.index = i + 1;
+					return true;
+				}
+				this.current = default;
+				return false;
+			}// MoveNext()
+
+			public readonly KeyValuePair<string, object> Current
+			{
+				[MethodImpl(MethodImplOptions.AggressiveInlining)]
+				get { return this.current; }
+			}// Current
+
+			readonly object System.Collections.IEnumerator.Current => this.current;
+
+			public void Reset()
+			{
+				this.index = 0;
+				this.current = default;
+			}// Reset()
+
+			[MethodImpl(MethodImplOptions.AggressiveInlining)]
+			public readonly void Dispose() { }
+		}//struct Enumerator
+		#endregion
 	}// struct RowStore
 	#endregion
 

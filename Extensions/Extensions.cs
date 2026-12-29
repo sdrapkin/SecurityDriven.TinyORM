@@ -1,7 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 
 namespace SecurityDriven.TinyORM.Extensions
 {
@@ -11,16 +10,19 @@ namespace SecurityDriven.TinyORM.Extensions
 		public static (TT, Type) WithType<TT>(this TT entity) => (entity, typeof(TT));
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public static T[] GetList_itemsArray<T>(this List<T> list) => (T[])new ListUnion { List = list }.ListAccessor.Item1;
-
-		[StructLayout(LayoutKind.Explicit)]
-		struct ListUnion
+		public static T[] GetList_itemsArray<T>(this List<T> list)
 		{
-			[FieldOffset(0)]
-			public object List;
+			if (list == null) ThrowArgumentNullException(nameof(list));
+			return ListItemsAccessor<T>.GetItems(list);
+		}// GetList_itemsArray<T>()
 
-			[FieldOffset(0)]
-			public Tuple<object> ListAccessor;
-		}// struct ListUnion
+		static class ListItemsAccessor<T>
+		{
+			[UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_items")]
+			public static extern ref T[] GetItems(List<T> list);
+		}// class ListItemsAccessor<T>
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static void ThrowArgumentNullException(string paramName) => throw new ArgumentNullException(paramName);
 	}// class Extensions
 }//ns

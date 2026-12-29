@@ -8,8 +8,11 @@ namespace SecurityDriven.TinyORM
 	/// <summary>
 	/// CallerIdentity class.
 	/// </summary>
-	sealed public class CallerIdentity
+	public sealed class CallerIdentity
 	{
+		readonly Guid userId;
+		internal readonly byte[] UserIdAsBytes;
+
 		/// <summary>
 		/// Initializes a new instance of the <see cref="CallerIdentity"/> class.
 		/// </summary>
@@ -17,11 +20,12 @@ namespace SecurityDriven.TinyORM
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public CallerIdentity(Guid userId)
 		{
-			this.UserId = userId;
+			this.userId = userId;
+			this.UserIdAsBytes = (userId == Guid.Empty)
+				? Util.ZeroLengthArray<byte>.Value
+				: userId.ToByteArray();
 		}//ctor
 
-		Guid userId;
-		internal byte[] UserIdAsBytes;
 		/// <summary>
 		/// Gets the user id.
 		/// </summary>
@@ -29,18 +33,7 @@ namespace SecurityDriven.TinyORM
 		public Guid UserId
 		{
 			[MethodImpl(MethodImplOptions.AggressiveInlining)]
-			get
-			{
-				return userId;
-			}
-			private set
-			{
-				userId = value;
-				if (value == Guid.Empty)
-					UserIdAsBytes = Util.ZeroLengthArray<byte>.Value;
-				else
-					UserIdAsBytes = value.ToByteArray();
-			}
+			get { return this.userId; }
 		}//UserId
 
 		/// <summary>
@@ -53,6 +46,6 @@ namespace SecurityDriven.TinyORM
 		/// Gets the anonymous caller identity delegate.
 		/// </summary>
 		/// <value>The anonymous caller identity delegate.</value>
-		public static readonly Func<CallerIdentity> AnonymousDelegate = () => Anonymous;
+		public static readonly Func<CallerIdentity> AnonymousDelegate = static () => Anonymous;
 	}// class CallerIdentity
 }//ns

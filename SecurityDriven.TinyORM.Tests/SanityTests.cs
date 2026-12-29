@@ -54,7 +54,7 @@ namespace SecurityDriven.TinyORM.Tests
 		{
 			var assembly = typeof(TinyORM.DbContext).Assembly;
 			FileVersionInfo fvi = FileVersionInfo.GetVersionInfo(assembly.Location);
-			const string expectedProductVersion = "2.0.0";
+			const string expectedProductVersion = "3.0.0";
 			const string expectedFileVersion = expectedProductVersion + ".0";
 
 			Assert.IsTrue(fvi.ProductVersion.StartsWith(expectedProductVersion, StringComparison.Ordinal));
@@ -466,7 +466,7 @@ namespace SecurityDriven.TinyORM.Tests
 		{
 			var query = await db.QueryAsync("select 'abc' as [Value] union all select @txt", new { txt = "def" });
 			var str = query.First()["Value"] as string;
-			Assert.AreEqual(str, "abc");
+			Assert.AreEqual("abc", str);
 		}
 
 		[TestMethod]
@@ -482,7 +482,7 @@ namespace SecurityDriven.TinyORM.Tests
 		{
 			var query = await db.QueryAsync("select 'abc' as [Value]");
 			var str = query.Single()["Value"] as string;
-			Assert.AreEqual(str, "abc");
+			Assert.AreEqual("abc", str);
 		}
 
 		[TestMethod]
@@ -517,7 +517,7 @@ namespace SecurityDriven.TinyORM.Tests
 		{
 			var row = (await db.QueryAsync("select 'abc' as [Value]")).Single();
 			string value = row["Value"] as string;
-			Assert.AreEqual(value, "abc");
+			Assert.AreEqual("abc", value);
 		}
 
 		[TestMethod]
@@ -534,7 +534,7 @@ namespace SecurityDriven.TinyORM.Tests
 			var queryBatch = QueryBatch.Create();
 			queryBatch.AddQuery("declare @foo table(id int not null); insert @foo values (@id), (@id), (@id);", new { id = 37 });
 			var val = await db.CommitQueryBatchAsync(queryBatch);
-			Assert.AreEqual(val, 3);
+			Assert.AreEqual(3, val);
 		}
 
 		[TestMethod]
@@ -632,7 +632,7 @@ namespace SecurityDriven.TinyORM.Tests
 			var sanity = await db.QueryAsync("SELECT 2 + 2;");
 			Assert.IsTrue((int)sanity[0][0] == (2 + 2));
 
-			await Assert.ThrowsExceptionAsync<TransactionAbortedException>(async () =>
+			await Assert.ThrowsExactlyAsync<TransactionAbortedException>(async () =>
 			{
 				using (var ts = DbContext.CreateTransactionScope())
 				{
@@ -729,7 +729,7 @@ namespace SecurityDriven.TinyORM.Tests
 				Assert.IsTrue(k == null);
 			}
 			{
-				await Assert.ThrowsExceptionAsync<InvalidCastException>(async () =>
+				await Assert.ThrowsExactlyAsync<InvalidCastException>(async () =>
 				{
 					int? k = (int?)(await db.QueryAsync("select @i", new { i = (long?)123 }))[0][0];
 				}); // should throw, because "long?" to "int?" is not convertible for non-null
@@ -745,7 +745,7 @@ namespace SecurityDriven.TinyORM.Tests
 				Assert.IsTrue(m == null);
 			}
 			{
-				await Assert.ThrowsExceptionAsync<InvalidCastException>(async () =>
+				await Assert.ThrowsExactlyAsync<InvalidCastException>(async () =>
 				{
 					int? m = (int?)(await db.QueryAsync("select @i", new { i = (long)123 }))[0][0];
 				}); // should throw, because "long" to "int?" is not convertible for non-null

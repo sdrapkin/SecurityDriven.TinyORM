@@ -7,22 +7,24 @@ namespace SecurityDriven.TinyORM.Utils
 	// Based on https://referencesource.microsoft.com/#mscorlib/system/text/stringbuildercache.cs
 	internal static class StringBuilderCache
 	{
+		const int DEFAULT_CAPACITY = 256;
+		const int MAX_SIZE = 4096;
+
 		[ThreadStatic]
 		static StringBuilder _cachedInstance;
-		const int MAX_SIZE = 1024;
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public static StringBuilder Acquire(int capacity = 16)
+		public static StringBuilder Acquire(int capacity = DEFAULT_CAPACITY)
 		{
-			if (capacity <= MAX_SIZE)
+			if ((uint)capacity <= MAX_SIZE)
 			{
 				StringBuilder cachedInstance = _cachedInstance;
-				if ((cachedInstance != null) && (capacity <= cachedInstance.Capacity))
+				if (cachedInstance != null && capacity <= cachedInstance.Capacity)
 				{
 					_cachedInstance = null;
-					cachedInstance.Length = 0;
 					return cachedInstance;
 				}
+				return new StringBuilder(capacity < DEFAULT_CAPACITY ? DEFAULT_CAPACITY : capacity);
 			}
 			return new StringBuilder(capacity);
 		}// Acquire()
@@ -30,9 +32,9 @@ namespace SecurityDriven.TinyORM.Utils
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public static string GetStringAndRelease(StringBuilder sb)
 		{
-			string @string = sb.ToString();
+			string result = sb.ToString();
 			Release(sb);
-			return @string;
+			return result;
 		}// GetStringAndRelease()
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -40,6 +42,7 @@ namespace SecurityDriven.TinyORM.Utils
 		{
 			if (sb.Capacity <= MAX_SIZE)
 			{
+				sb.Length = 0;
 				_cachedInstance = sb;
 			}
 		}// Release()

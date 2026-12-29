@@ -1,39 +1,179 @@
 ﻿using System;
+#if NETCOREAPP3_0_OR_GREATER
+using System.Buffers.Binary;
+using System.Numerics;
+#endif
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Threading;
 
 namespace SecurityDriven.TinyORM.Helpers
 {
 	public static class SequentialGuid
 	{
+		// https://tools.ietf.org/html/rfc4122 UUID zero-tick starts on 1582-October-15 00:00:00.000 UTC
+		static readonly long UuidStartTicks = new DateTime(1582, 10, 15, 0, 0, 0, DateTimeKind.Utc).Ticks;
+
+		const ulong TIMESTAMP_MASK = 0x0FFF_FFFF_FFFF_FFFFUL;
+		const ulong VERSION_1_BITS = 0x1000_0000_0000_0000UL;
+		const int RANDOM_BUFFER_BYTES = 1024; // 128 GUIDs per CSPRNG refill
+
+		static long s_lastTimestamp;
+
+#if !(NETSTANDARD2_1_OR_GREATER || NETCOREAPP2_1_OR_GREATER)
+		static readonly RandomNumberGenerator s_rng = RandomNumberGenerator.Create();
+#endif
+
+		[ThreadStatic]
+		static RandomBuffer t_randomBuffer;
+
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public static Guid NewSequentialGuid() => GuidStruct.NewSequentialGuid();
-
-		#region LongStruct
-		[StructLayout(LayoutKind.Explicit, Pack = 1)]
-		struct LongStruct
+		public static Guid NewSequentialGuid()
 		{
-			[FieldOffset(0)]
-			public long Value;
+			var guidStruct = default(GuidStruct);
+			guidStruct.Low64 = NextRandomInt64();
+			WriteTimestamp(ref guidStruct, NextMonotonicTimestamp());
+			return guidStruct.Value;
+		}// NewSequentialGuid()
 
-			[FieldOffset(0)]
-			public byte B0;
-			[FieldOffset(1)]
-			public byte B1;
-			[FieldOffset(2)]
-			public byte B2;
-			[FieldOffset(3)]
-			public byte B3;
-			[FieldOffset(4)]
-			public byte B4;
-			[FieldOffset(5)]
-			public byte B5;
-			[FieldOffset(6)]
-			public byte B6;
-			[FieldOffset(7)]
-			public byte B7;
-		}// struct LongStruct
-		#endregion
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public static DateTime ExtractDateTimeUtc(this Guid g)
+		{
+			var guidStruct = new GuidStruct { Value = g };
+			long timestamp = ReadTimestamp(in guidStruct);
+			return new DateTime(timestamp + UuidStartTicks, DateTimeKind.Utc);
+		}// ExtractDateTimeUtc()
+
+#if Experimental
+		/// <summary>
+		/// Returns SMALLEST guid with the given utc timestamp. Useful for time-based database range searches.
+		/// </summary>
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public static Guid LowerGuidForDateTimeUtc(DateTime utc)
+		{
+			long timestamp = utc.Ticks - UuidStartTicks;
+			if (timestamp < 0) ThrowTimestampOutOfRangeException(nameof(utc));
+
+			var guidStruct = default(GuidStruct);
+			WriteTimestamp(ref guidStruct, timestamp);
+			return guidStruct.Value;
+		}// LowerGuidForDateTimeUtc()
+
+		/// <summary>
+		/// Returns LARGEST guid with the given utc timestamp. Useful for time-based database range searches.
+		/// </summary>
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public static Guid UpperGuidForDateTimeUtc(DateTime utc)
+		{
+			long timestamp = utc.Ticks - UuidStartTicks;
+			if (timestamp < 0) ThrowTimestampOutOfRangeException(nameof(utc));
+
+			var guidStruct = new GuidStruct { Low64 = -1L };
+			WriteTimestamp(ref guidStruct, timestamp);
+			return guidStruct.Value;
+		}// UpperGuidForDateTimeUtc()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static void ThrowTimestampOutOfRangeException(string paramName) =>
+			throw new ArgumentOutOfRangeException(paramName, "Timestamp must be on or after 1582-10-15 00:00:00 UTC.");
+#endif
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static long NextMonotonicTimestamp()
+		{
+			long now = DateTime.UtcNow.Ticks - UuidStartTicks;
+			long last = Volatile.Read(ref s_lastTimestamp);
+			while (true)
+			{
+				long next = now > last ? now : last + 1;
+				long original = Interlocked.CompareExchange(ref s_lastTimestamp, next, last);
+				if (original == last) return next;
+				last = original;
+			}//while
+		}// NextMonotonicTimestamp()
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static long NextRandomInt64()
+		{
+			var rb = t_randomBuffer;
+			if (rb != null)
+			{
+				int offset = rb.Offset;
+				if ((uint)offset <= (uint)(RANDOM_BUFFER_BYTES - sizeof(long)))
+				{
+					rb.Offset = offset + sizeof(long);
+					return BitConverter.ToInt64(rb.Bytes, offset);
+				}
+			}
+
+			return NextRandomInt64Slow(rb);
+		}// NextRandomInt64()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static long NextRandomInt64Slow(RandomBuffer rb)
+		{
+			if (rb == null)
+			{
+				rb = new RandomBuffer();
+				t_randomBuffer = rb;
+			}
+
+#if NETSTANDARD2_1_OR_GREATER || NETCOREAPP2_1_OR_GREATER
+			RandomNumberGenerator.Fill(rb.Bytes);
+#else
+			s_rng.GetBytes(rb.Bytes);
+#endif
+			rb.Offset = sizeof(long);
+			return BitConverter.ToInt64(rb.Bytes, 0);
+		}// NextRandomInt64Slow()
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static void WriteTimestamp(ref GuidStruct guidStruct, long timestamp)
+		{
+#if NETCOREAPP3_0_OR_GREATER
+			if (BitConverter.IsLittleEndian)
+			{
+				ulong tagged = ((ulong)timestamp & TIMESTAMP_MASK) | VERSION_1_BITS;
+				guidStruct.High64 = BitOperations.RotateLeft(BinaryPrimitives.ReverseEndianness(tagged), 16);
+				return;
+			}
+#endif
+			guidStruct.B8 = (byte)(timestamp >> 8);
+			guidStruct.B9 = (byte)timestamp;
+			guidStruct.BA = (byte)(((timestamp >> 56) & 0x0F) | 0x10);
+			guidStruct.BB = (byte)(timestamp >> 48);
+			guidStruct.BC = (byte)(timestamp >> 40);
+			guidStruct.BD = (byte)(timestamp >> 32);
+			guidStruct.BE = (byte)(timestamp >> 24);
+			guidStruct.BF = (byte)(timestamp >> 16);
+		}// WriteTimestamp()
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static long ReadTimestamp(in GuidStruct guidStruct)
+		{
+#if NETCOREAPP3_0_OR_GREATER
+			if (BitConverter.IsLittleEndian)
+			{
+				ulong reversed = BitOperations.RotateRight(guidStruct.High64, 16);
+				return (long)(BinaryPrimitives.ReverseEndianness(reversed) & TIMESTAMP_MASK);
+			}
+#endif
+			return ((long)(guidStruct.BA & 0x0F) << 56)
+				| ((long)guidStruct.BB << 48)
+				| ((long)guidStruct.BC << 40)
+				| ((long)guidStruct.BD << 32)
+				| ((long)guidStruct.BE << 24)
+				| ((long)guidStruct.BF << 16)
+				| ((long)guidStruct.B8 << 8)
+				| guidStruct.B9;
+		}// ReadTimestamp()
+
+		sealed class RandomBuffer
+		{
+			public readonly byte[] Bytes = new byte[RANDOM_BUFFER_BYTES];
+			public int Offset = RANDOM_BUFFER_BYTES;
+		}// class RandomBuffer
 
 		#region GuidStruct
 		[StructLayout(LayoutKind.Explicit, Pack = 1)]
@@ -43,39 +183,19 @@ namespace SecurityDriven.TinyORM.Helpers
 			public Guid Value;
 
 			[FieldOffset(0)]
-			public int IntValue0123;
-			[FieldOffset(4)]
-			public short ShortValue45;
-			[FieldOffset(10)]
-			public short ShortValueAB;
+			public long Low64;
 
-			[FieldOffset(0)]
-			public byte B0;
-			[FieldOffset(1)]
-			public byte B1;
-			[FieldOffset(2)]
-			public byte B2;
-			[FieldOffset(3)]
-			public byte B3;
-			[FieldOffset(4)]
-			public byte B4;
-			[FieldOffset(5)]
-			public byte B5;
+			[FieldOffset(8)]
+			public ulong High64;
 
-			[FieldOffset(6)] // biased for GUID_v4: always 4x
-			public byte B6;
-			[FieldOffset(7)]
-			public byte B7;
-			[FieldOffset(8)] // biased in GUID_v4: [8x, 9x, Ax, Bx]
+			[FieldOffset(8)]
 			public byte B8;
 			[FieldOffset(9)]
 			public byte B9;
-
 			[FieldOffset(10)]
 			public byte BA;
 			[FieldOffset(11)]
 			public byte BB;
-
 			[FieldOffset(12)]
 			public byte BC;
 			[FieldOffset(13)]
@@ -84,108 +204,7 @@ namespace SecurityDriven.TinyORM.Helpers
 			public byte BE;
 			[FieldOffset(15)]
 			public byte BF;
-
-			[MethodImpl(MethodImplOptions.AggressiveInlining)]
-			public static Guid NewSequentialGuid()
-			{
-				var guidStruct = new GuidStruct { Value = Guid.NewGuid() };
-				var uuidStruct = new GuidStruct { Value = GetSequentialUuid() };
-
-				return new Guid(
-					a: guidStruct.IntValue0123,
-					b: guidStruct.ShortValue45,
-
-					c: guidStruct.ShortValueAB,
-
-					d: uuidStruct.B1,
-					e: uuidStruct.B0,
-
-					f: uuidStruct.B7,
-					g: uuidStruct.B6,
-					h: uuidStruct.B5,
-					i: uuidStruct.B4,
-					j: uuidStruct.B3,
-					k: uuidStruct.B2);
-			}// NewSequentialGuid()
-
-			[System.Diagnostics.CodeAnalysis.SuppressMessage("Microsoft.Design", "CA1060:MovePInvokesToNativeMethodsClass")]
-			[DllImport("rpcrt4.dll", SetLastError = true), System.Security.SuppressUnmanagedCodeSecurity]
-			static extern int UuidCreateSequential(out Guid guid);
-
-			[MethodImpl(MethodImplOptions.AggressiveInlining)]
-			static Guid GetSequentialUuid()
-			{
-				const int RPC_S_OK = 0;
-				if (UuidCreateSequential(out var g) == RPC_S_OK) return g;
-				return ThrowException();
-
-				static Guid ThrowException() => throw new Exception("UuidCreateSequential did not return RPC_S_OK.");
-			}//GetSequentialUuid()
 		}// struct GuidStruct
 		#endregion
-
-		// https://tools.ietf.org/html/rfc4122 UUID zero-tick starts on 1582-October-15 (Gregorian reform to the Christian calendar)
-		static long UuidStartTicks = new DateTime(1582, 10, 15, 0, 0, 1, 1, DateTimeKind.Utc).Ticks;
-		public static DateTime ExtractDateTimeUtc(this Guid g)
-		{
-			var guidStruct = new GuidStruct { Value = g };
-			var longStruct = new LongStruct
-			{
-				B2 = guidStruct.BF,
-				B3 = guidStruct.BE,
-				B4 = guidStruct.BD,
-				B5 = guidStruct.BC,
-				B6 = guidStruct.BB,
-				B7 = (byte)(guidStruct.BA & 0x0F)
-			};
-			return new DateTime(longStruct.Value + UuidStartTicks, DateTimeKind.Utc);
-		}// ExtractDateTimeUtc()
-
-#if Experimental
-		/// <summary>
-		/// Returns SMALLEST guid with an approximate utc timestamp. Useful for time-based database range searches.  
-		/// </summary>
-		public static Guid LowerGuidForDateTimeUtc(DateTime utc)
-		{
-			var longStruct = new LongStruct { Value = utc.Ticks - UuidStartTicks };
-			var guidStruct = new GuidStruct
-			{
-				BA = (byte)(longStruct.B7 & 0x0F),
-				BB = longStruct.B6,
-				BC = longStruct.B5,
-				BD = longStruct.B4,
-				BE = longStruct.B3,
-				BF = longStruct.B2
-			};
-
-			return guidStruct.Value;
-		}// LowerGuidForDateTimeUtc()
-
-		/// <summary>
-		/// Returns LARGEST guid with an approximate utc timestamp. Useful for time-based database range searches.  
-		/// </summary>
-		public static Guid UpperGuidForDateTimeUtc(DateTime utc)
-		{
-			var longStruct = new LongStruct { Value = utc.Ticks - UuidStartTicks };
-			var guidStruct = new GuidStruct
-			{
-				IntValue0123 = -1, // 0xFF_FF_FF_FF
-				ShortValue45 = -1, // 0xFF_FF
-				B6 = 0xFF,
-				B7 = 0xFF,
-				B8 = 0xFF,
-				B9 = 0xFF,
-
-				BA = (byte)(longStruct.B7 | 0xF0),
-				BB = longStruct.B6,
-				BC = longStruct.B5,
-				BD = longStruct.B4,
-				BE = longStruct.B3,
-				BF = longStruct.B2
-			};
-
-			return guidStruct.Value;
-		}// UpperGuidForDateTimeUtc()
-#endif
 	}//class SequentialGuid
 }//ns

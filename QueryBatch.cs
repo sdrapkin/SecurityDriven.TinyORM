@@ -63,7 +63,7 @@ namespace SecurityDriven.TinyORM
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public QueryBatch AddQuery(QueryInfo queryInfo)
 		{
-			if (queryInfo == null) ThrowArgumentNullException(nameof(queryInfo));
+			ArgumentNullException.ThrowIfNull(queryInfo);
 			this.queryList.Add(new NameValueTypeTuple(queryInfo.SQL, queryInfo.GetParameterMapOrNull()));
 			return this;
 		}// AddQuery() - QueryInfo
@@ -71,7 +71,7 @@ namespace SecurityDriven.TinyORM
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public QueryBatch Append(QueryBatch queryBatch)
 		{
-			if (queryBatch == null) ThrowArgumentNullException(nameof(queryBatch));
+			ArgumentNullException.ThrowIfNull(queryBatch);
 			if (queryBatch.queryList.Count > 0)
 			{
 				this.queryList.AddRange(queryBatch.queryList);
@@ -81,7 +81,7 @@ namespace SecurityDriven.TinyORM
 
 		public QueryBatch Append(IEnumerable<QueryBatch> queryBatchList)
 		{
-			if (queryBatchList == null) ThrowArgumentNullException(nameof(queryBatchList));
+			ArgumentNullException.ThrowIfNull(queryBatchList);
 
 			if (queryBatchList is IReadOnlyList<QueryBatch> readOnlyList)
 			{
@@ -97,7 +97,7 @@ namespace SecurityDriven.TinyORM
 				}//for
 
 				if (totalToAdd == 0) return this;
-				EnsureCapacity(this.queryList.Count + totalToAdd);
+				this.queryList.EnsureCapacity(this.queryList.Count + totalToAdd);
 
 				for (int i = 0; i < listCount; ++i)
 				{
@@ -119,19 +119,7 @@ namespace SecurityDriven.TinyORM
 			return this;
 		}// Append()
 
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		void EnsureCapacity(int required)
-		{
-			int currentCapacity = this.queryList.Capacity;
-			if (currentCapacity < required)
-			{
-				int newCapacity = currentCapacity == 0 ? 4 : currentCapacity * 2;
-				if (newCapacity < required) newCapacity = required;
-				this.queryList.Capacity = newCapacity;
-			}
-		}// EnsureCapacity()
-
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void ThrowArgumentNullException(string paramName) => throw new ArgumentNullException(paramName);
-	}//class QueryBatch
+	}// class QueryBatch
 }//ns

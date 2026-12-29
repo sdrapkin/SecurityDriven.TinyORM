@@ -3,8 +3,6 @@ using System.Runtime.CompilerServices;
 
 namespace SecurityDriven.TinyORM
 {
-	using Utils;
-
 	/// <summary>
 	/// CallerIdentity class.
 	/// </summary>
@@ -22,7 +20,7 @@ namespace SecurityDriven.TinyORM
 		{
 			this.userId = userId;
 			this.UserIdAsBytes = (userId == Guid.Empty)
-				? Util.ZeroLengthArray<byte>.Value
+				? Array.Empty<byte>()
 				: userId.ToByteArray();
 		}//ctor
 
@@ -34,7 +32,7 @@ namespace SecurityDriven.TinyORM
 		{
 			[MethodImpl(MethodImplOptions.AggressiveInlining)]
 			get { return this.userId; }
-		}//UserId
+		}// UserId
 
 		/// <summary>
 		/// Gets the anonymous caller identity.

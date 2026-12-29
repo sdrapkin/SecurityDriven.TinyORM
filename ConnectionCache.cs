@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Transactions;
+using Microsoft.Data.SqlClient;
 
 namespace SecurityDriven.TinyORM
 {
@@ -78,77 +79,27 @@ namespace SecurityDriven.TinyORM
 			DbContext db,
 			Transaction currentTransaction,
 			string connectionString,
-			ConnectionWrapperContainer connectionWrapperContainer)
+			ConnectionWrapperContainer container)
 		{
-			if (connectionWrapperContainer == null)
-			{
-				TransactionStatus status = currentTransaction.TransactionInformation.Status;
-				if (status != TransactionStatus.Active)
-				{
-					Throw_TransactionNotActiveException(status);
-				}
-
-				connectionWrapperContainer = transactionConnections.GetOrAdd(key: currentTransaction, valueFactory: _getNewConnectionCache);
-			}
+			container ??= GetOrCreateContainer(currentTransaction);
 
 			ConnectionWrapper wrappedConnection = null;
 			bool subscribeToCompleted = false;
 			bool isCompleted = false;
 
-			lock (connectionWrapperContainer)
+			lock (container.SyncLock)
 			{
-				if (connectionWrapperContainer.IsCompleted)
+				if (container.IsCompleted)
 				{
 					isCompleted = true;
 				}
 				else
 				{
-					ref var _containerConnectionString = ref connectionWrapperContainer.ConnectionString;
-					ref var _containerConnectionWrapper = ref connectionWrapperContainer.ConnectionWrapper;
-
-					if (_containerConnectionString == null)
+					wrappedConnection = FindConnectionLocked(container, connectionString);
+					if (wrappedConnection == null)
 					{
 						wrappedConnection = db.GetNewWrappedConnection();
-						_containerConnectionString = connectionString;
-						Volatile.Write(ref _containerConnectionWrapper, wrappedConnection);
-						subscribeToCompleted = true;
-					}
-					else if (object.ReferenceEquals(_containerConnectionString, connectionString)
-						|| string.Equals(_containerConnectionString, connectionString, StringComparison.Ordinal))
-					{
-						Debug.Assert(_containerConnectionWrapper != null);
-						wrappedConnection = _containerConnectionWrapper;
-					}
-					else
-					{
-						var extraConnections = connectionWrapperContainer.ExtraConnections;
-						if (extraConnections != null)
-						{
-							for (int i = 0; i < extraConnections.Length; ++i)
-							{
-								ref readonly var entry = ref extraConnections[i];
-								if (object.ReferenceEquals(entry.ConnectionString, connectionString)
-									|| string.Equals(entry.ConnectionString, connectionString, StringComparison.Ordinal))
-								{
-									wrappedConnection = entry.Wrapper;
-									break;
-								}
-							}//for
-						}
-
-						if (wrappedConnection == null)
-						{
-							// Copy-on-write append so readers stay lock-free
-							wrappedConnection = db.GetNewWrappedConnection();
-							int oldLength = extraConnections != null ? extraConnections.Length : 0;
-							var newExtraConnections = new ConnectionEntry[oldLength + 1];
-							if (oldLength > 0)
-							{
-								Array.Copy(extraConnections, newExtraConnections, oldLength);
-							}
-							newExtraConnections[oldLength] = new ConnectionEntry(connectionString, wrappedConnection);
-							Volatile.Write(ref connectionWrapperContainer.ExtraConnections, newExtraConnections);
-						}
+						subscribeToCompleted = AddConnectionLocked(container, connectionString, wrappedConnection);
 					}
 
 					wrappedConnection.IncrementUseCount();
@@ -162,28 +113,151 @@ namespace SecurityDriven.TinyORM
 
 			if (subscribeToCompleted)
 			{
-				try
-				{
-					currentTransaction.TransactionCompleted += OnTransactionCompletedAction;
-				}
-				catch
-				{
-					CleanupTransaction(currentTransaction);
-					wrappedConnection.Dispose();
-					throw;
-				}
-
-				// If the transaction completed just before subscription, TransactionCompleted
-				// fires synchronously and marks the container completed.
-				if (Volatile.Read(ref connectionWrapperContainer.IsCompleted))
-				{
-					wrappedConnection.Dispose();
-					Throw_TransactionCompletedException(currentTransaction);
-				}
+				SubscribeToTransactionCompleted(currentTransaction, container, wrappedConnection);
 			}
 
 			return wrappedConnection;
 		}// GetTransactionLinkedConnectionSlow()
+
+		/// <summary>
+		/// Binds an externally managed SqlConnection (e.g., from Dapper or ADO.NET) to the current
+		/// ambient Transaction so TinyORM reuses it without disposing it or triggering MSDTC promotion.
+		/// </summary>
+		internal static void AttachExternalConnection(DbContext db, Transaction currentTransaction, SqlConnection externalConnection)
+		{
+			if (currentTransaction == null) throw new InvalidOperationException("An ambient TransactionScope is required to attach an external SqlConnection.");
+			ArgumentNullException.ThrowIfNull(externalConnection);
+
+			string connectionString = db.connectionString;
+			var container = transactionConnections.TryGetValue(currentTransaction, out var existingContainer)
+				? existingContainer
+				: GetOrCreateContainer(currentTransaction);
+
+			bool subscribeToCompleted = false;
+			bool isCompleted = false;
+
+			lock (container.SyncLock)
+			{
+				if (container.IsCompleted)
+				{
+					isCompleted = true;
+				}
+				else
+				{
+					var existing = FindConnectionLocked(container, connectionString);
+					if (existing != null)
+					{
+						if (!object.ReferenceEquals(existing.Connection, externalConnection))
+						{
+							Throw_ConnectionAlreadyBoundException();
+						}
+					}
+					else
+					{
+						var wrapper = new ConnectionWrapper(externalConnection, ownsConnection: false);
+						subscribeToCompleted = AddConnectionLocked(container, connectionString, wrapper);
+					}
+				}
+			}// release lock
+
+			if (isCompleted)
+			{
+				Throw_TransactionCompletedException(currentTransaction);
+			}
+
+			if (subscribeToCompleted)
+			{
+				SubscribeToTransactionCompleted(currentTransaction, container, callerOwnedRef: null);
+			}
+		}// AttachExternalConnection()
+
+		static ConnectionWrapperContainer GetOrCreateContainer(Transaction currentTransaction)
+		{
+			TransactionStatus status = currentTransaction.TransactionInformation.Status;
+			if (status != TransactionStatus.Active)
+			{
+				Throw_TransactionNotActiveException(status);
+			}
+
+			return transactionConnections.GetOrAdd(key: currentTransaction, valueFactory: _getNewConnectionCache);
+		}// GetOrCreateContainer()
+
+		static ConnectionWrapper FindConnectionLocked(ConnectionWrapperContainer container, string connectionString)
+		{
+			string primaryCs = container.ConnectionString;
+			if (primaryCs == null) return null;
+
+			if (object.ReferenceEquals(primaryCs, connectionString)
+				|| string.Equals(primaryCs, connectionString, StringComparison.Ordinal))
+			{
+				Debug.Assert(container.ConnectionWrapper != null);
+				return container.ConnectionWrapper;
+			}
+
+			var extraConnections = container.ExtraConnections;
+			if (extraConnections != null)
+			{
+				for (int i = 0; i < extraConnections.Length; ++i)
+				{
+					ref readonly var entry = ref extraConnections[i];
+					if (object.ReferenceEquals(entry.ConnectionString, connectionString)
+						|| string.Equals(entry.ConnectionString, connectionString, StringComparison.Ordinal))
+					{
+						return entry.Wrapper;
+					}
+				}//for
+			}
+
+			return null;
+		}// FindConnectionLocked()
+
+		static bool AddConnectionLocked(ConnectionWrapperContainer container, string connectionString, ConnectionWrapper wrapper)
+		{
+			if (container.ConnectionString == null)
+			{
+				container.ConnectionString = connectionString;
+				Volatile.Write(ref container.ConnectionWrapper, wrapper);
+				return true; // first connection in container -> subscribe to TransactionCompleted
+			}
+
+			// Copy-on-write append so readers stay lock-free
+			var extraConnections = container.ExtraConnections;
+			int oldLength = extraConnections != null ? extraConnections.Length : 0;
+			var newExtraConnections = new ConnectionEntry[oldLength + 1];
+			if (oldLength > 0)
+			{
+				Array.Copy(extraConnections, newExtraConnections, oldLength);
+			}
+			newExtraConnections[oldLength] = new ConnectionEntry(connectionString, wrapper);
+			Volatile.Write(ref container.ExtraConnections, newExtraConnections);
+			return false;
+		}// AddConnectionLocked()
+
+		static void SubscribeToTransactionCompleted(Transaction currentTransaction, ConnectionWrapperContainer container, ConnectionWrapper callerOwnedRef)
+		{
+			try
+			{
+				currentTransaction.TransactionCompleted += OnTransactionCompletedAction;
+			}
+			catch
+			{
+				CleanupTransaction(currentTransaction);
+				callerOwnedRef?.Dispose();
+				throw;
+			}
+
+			// If the transaction completed just before subscription, TransactionCompleted
+			// fires synchronously and marks the container completed.
+			if (Volatile.Read(ref container.IsCompleted))
+			{
+				callerOwnedRef?.Dispose();
+				Throw_TransactionCompletedException(currentTransaction);
+			}
+		}// SubscribeToTransactionCompleted()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static void Throw_ConnectionAlreadyBoundException() =>
+			throw new InvalidOperationException("A different SqlConnection is already bound to this DbContext in the current ambient transaction.");
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void Throw_TransactionCompletedException(Transaction transaction)
@@ -212,7 +286,7 @@ namespace SecurityDriven.TinyORM
 
 		static void OnTransactionCompleted(object sender, TransactionEventArgs e) => CleanupTransaction(e.Transaction);
 
-		static void CleanupTransaction(Transaction transaction)
+		internal static void CleanupTransaction(Transaction transaction)
 		{
 			if (transaction == null) return;
 
@@ -221,7 +295,7 @@ namespace SecurityDriven.TinyORM
 				ConnectionWrapper firstWrapper;
 				ConnectionEntry[] extraConnections;
 
-				lock (connectionWrapperContainer)
+				lock (connectionWrapperContainer.SyncLock)
 				{
 					Volatile.Write(ref connectionWrapperContainer.IsCompleted, true);
 					firstWrapper = connectionWrapperContainer.ConnectionWrapper;
@@ -268,6 +342,7 @@ namespace SecurityDriven.TinyORM
 
 		internal sealed class ConnectionWrapperContainer
 		{
+			public readonly Lock SyncLock = new();
 			public bool IsCompleted;
 			public string ConnectionString;
 			public ConnectionWrapper ConnectionWrapper;

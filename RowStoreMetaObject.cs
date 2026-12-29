@@ -8,16 +8,11 @@ using System.Threading;
 
 namespace SecurityDriven.TinyORM
 {
-	using Utils;
-
-	// based on Dapper's approach, with per-call-site inline schema caching
+	// Per-call-site inline schema caching for dynamic RowStore access
 	sealed class RowStoreMetaObject : DynamicMetaObject
 	{
 		static readonly MethodInfo s_cacheGetValueMethod = typeof(MemberCache).GetMethod(nameof(MemberCache.GetValue), BindingFlags.Instance | BindingFlags.Public);
 		static readonly MethodInfo s_cacheSetValueMethod = typeof(MemberCache).GetMethod(nameof(MemberCache.SetValue), BindingFlags.Instance | BindingFlags.Public);
-		static readonly FieldNotFound s_notFound =
-			(FieldNotFound)typeof(RowStore).GetField("notFound", BindingFlags.Static | BindingFlags.NonPublic)?.GetValue(null)
-			?? new FieldNotFound();
 
 		public RowStoreMetaObject(Expression expression, BindingRestrictions restrictions) : base(expression, restrictions) { }
 		public RowStoreMetaObject(Expression expression, BindingRestrictions restrictions, object value) : base(expression, restrictions, value) { }
@@ -75,7 +70,7 @@ namespace SecurityDriven.TinyORM
 				return rowStore.Schema.FieldNames;
 			}
 
-			return Util.ZeroLengthArray<string>.Value;
+			return Array.Empty<string>();
 		}// GetDynamicMemberNames()
 
 		#region MemberCache
@@ -114,7 +109,7 @@ namespace SecurityDriven.TinyORM
 					? entry.Index
 					: ResolveIndex(schema);
 
-				if (index < 0) return s_notFound;
+				if (index < 0) return RowStore.NotFound;
 
 				var result = rowValues[index];
 				return object.ReferenceEquals(result, DBNull.Value) ? null : result;

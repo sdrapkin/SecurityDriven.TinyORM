@@ -34,6 +34,7 @@ namespace SecurityDriven.TinyORM
 		public static DbContext Create(string connectionString) => new DbContext(connectionString);
 
 		#region QueryAsync()
+		[OverloadResolutionPriority(-1)]
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public Task<List<RowStore>> QueryAsync<TParamType>(
 			string sql,
@@ -82,7 +83,7 @@ namespace SecurityDriven.TinyORM
 		public Task<List<T>> QueryAsync<TParamType, T>(
 			string sql,
 			TParamType param,
-			Func<T> entityFactory,
+			Func<T> entityFactory = null,
 			int? commandTimeout = null,
 			bool sqlTextOnly = false,
 			CancellationToken cancellationToken = default,
@@ -97,7 +98,23 @@ namespace SecurityDriven.TinyORM
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public Task<List<T>> QueryAsync<T>(
 			string sql,
-			Func<T> entityFactory,
+			object param,
+			Func<T> entityFactory = null,
+			int? commandTimeout = null,
+			bool sqlTextOnly = false,
+			CancellationToken cancellationToken = default,
+			[CallerMemberName] string callerMemberName = null,
+			[CallerFilePath] string callerFilePath = null,
+			[CallerLineNumber] int callerLineNumber = 0
+		) where T : class, new()
+		{
+			return InternalQueryAsync<object, T>(sql, param, entityFactory, commandTimeout, sqlTextOnly, cancellationToken, callerMemberName, callerFilePath, callerLineNumber);
+		}// QueryAsync<T>() - object param
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public Task<List<T>> QueryAsync<T>(
+			string sql,
+			Func<T> entityFactory = null,
 			int? commandTimeout = null,
 			bool sqlTextOnly = false,
 			CancellationToken cancellationToken = default,
@@ -107,12 +124,12 @@ namespace SecurityDriven.TinyORM
 		) where T : class, new()
 		{
 			return InternalQueryAsync<string, T>(sql, null, entityFactory, commandTimeout, sqlTextOnly, cancellationToken, callerMemberName, callerFilePath, callerLineNumber);
-		}// QueryAsync<T>() parameterless
+		}// QueryAsync<T>() - parameterless
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public Task<List<T>> QueryAsync<T>(
 			QueryInfo queryInfo,
-			Func<T> entityFactory,
+			Func<T> entityFactory = null,
 			int? commandTimeout = null,
 			bool sqlTextOnly = false,
 			CancellationToken cancellationToken = default,
@@ -173,7 +190,6 @@ namespace SecurityDriven.TinyORM
 		#endregion
 
 		#region CommitQueryBatchAsync()
-		[System.Diagnostics.CodeAnalysis.SuppressMessage("Microsoft.Security", "CA2100:Review SQL queries for security vulnerabilities")]
 		public Task<int> CommitQueryBatchAsync(
 			QueryBatch queryBatch,
 			int batchSize = 0,
@@ -188,80 +204,101 @@ namespace SecurityDriven.TinyORM
 
 			cancellationToken.ThrowIfCancellationRequested();
 
+			if (queryBatch.queryList.Count == 0) return s_zeroIntTask;
+
+			return CommitQueryBatchCoreAsync(queryBatch, batchSize, cancellationToken, callerMemberName, callerFilePath, callerLineNumber);
+		}// CommitQueryBatchAsync()
+
+		[System.Diagnostics.CodeAnalysis.SuppressMessage("Microsoft.Security", "CA2100:Review SQL queries for security vulnerabilities")]
+		async Task<int> CommitQueryBatchCoreAsync(
+			QueryBatch queryBatch,
+			int batchSize,
+			CancellationToken cancellationToken,
+			string callerMemberName,
+			string callerFilePath,
+			int callerLineNumber)
+		{
 			var queryList = queryBatch.queryList;
 			int queryBatchCount = queryList.Count;
-			if (queryBatchCount == 0) return s_zeroIntTask;
-
 			int effectiveBatchSize = batchSize == 0 ? this.batchSize : batchSize;
 			int shortBatchSize = effectiveBatchSize / 3;
 			int cumulativeResult = 0;
 
 			byte[] callerIdentity = GetCallerIdentityBytes();
+			string codeTraceString = CommandExtensions.MakeCodeTraceString(callerMemberName, callerFilePath, callerLineNumber);
 			var ambientTransaction = Transaction.Current;
 
-			using (var ts = DbContext.CreateTransactionScope(ambientTransaction, commandTimeout: null))
+			try
 			{
-				using (var connLease = this.GetConnectionLease(ambientTransaction))
+				await using var connLease = this.GetConnectionLease(ambientTransaction);
+				var conn = connLease.Connection;
+
+				if (conn.State != ConnectionState.Open)
 				{
-					var conn = connLease.Connection;
-					if (conn.State != ConnectionState.Open) conn.Open();
+					await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+				}
 
-					int maxBatchBuffer = (int)Math.Min((long)queryBatchCount, (long)effectiveBatchSize + shortBatchSize);
-					var batchCommands = new SqlCommand[maxBatchBuffer];
+				SqlTransaction localTransaction = null;
+				if (ambientTransaction == null)
+				{
+					localTransaction = (SqlTransaction)await conn.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
+				}
+
+				await using (localTransaction)
+				{
 					int offset = 0;
-
 					while (offset < queryBatchCount)
 					{
 						cancellationToken.ThrowIfCancellationRequested();
 
 						int remaining = queryBatchCount - offset;
 						int currentBatchCount = ((long)remaining - effectiveBatchSize <= shortBatchSize) ? remaining : effectiveBatchSize;
-						int createdCount = 0;
 
-						try
+						await using var sqlBatch = new SqlBatch
 						{
-							using (var sqlCommandSetWrapper = new SqlCommandSetWrapper())
-							{
-								for (int i = 0; i < currentBatchCount; ++i)
-								{
-									var element = queryList[offset + i];
-									string commandString = string.Concat(CommandExtensions.CMD_HEADER_QUERYBATCH, element.Item1, CommandExtensions.CMD_FOOTER);
-									var command = new SqlCommand(commandString);
-									batchCommands[createdCount++] = command;
+							Connection = conn,
+							Transaction = localTransaction,
+							Timeout = 0 // infinite timeout for all commands in the batch
+						};
 
-									if (element.Item2 != null)
-									{
-										command.SetParametersFromDictionary(element.Item2);
-									}
-
-									command.SetupMetaParameters(callerIdentity, callerMemberName, callerFilePath, callerLineNumber);
-									sqlCommandSetWrapper.Append(command);
-								}//for
-
-								sqlCommandSetWrapper.Connection = conn;
-								sqlCommandSetWrapper.CommandTimeout = 0; // set infinite timeout for all sql commands in SqlCommandSet
-								cumulativeResult += sqlCommandSetWrapper.ExecuteNonQuery();
-							}// using SqlCommandSetWrapper
-						}
-						finally
+						var batchCommands = sqlBatch.BatchCommands;
+						for (int i = 0; i < currentBatchCount; ++i)
 						{
-							for (int i = 0; i < createdCount; ++i)
-							{
-								batchCommands[i].Dispose();
-								batchCommands[i] = null;
-							}//for
-						}//finally
+							var element = queryList[offset + i];
+							string originalSql = element.Item1;
+							string sql = originalSql;
+							var batchCommand = new SqlBatchCommand();
 
+							if (element.Item2 != null)
+							{
+								CommandExtensions.BindParametersFromDictionary(ref sql, batchCommand.Parameters, element.Item2);
+							}
+
+							CommandExtensions.SetupMetaParameters(batchCommand.Parameters, callerIdentity, codeTraceString);
+							batchCommand.CommandText = CommandExtensions.WrapSqlIfUnmodified(originalSql, sql, isBatch: true);
+							batchCommands.Add(batchCommand);
+						}//for
+
+						cumulativeResult += await sqlBatch.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 						offset += currentBatchCount;
 					}//while
-				}//connLease
 
-				cancellationToken.ThrowIfCancellationRequested();
-				ts.Complete();
-			}//ts
+					cancellationToken.ThrowIfCancellationRequested();
 
-			return cumulativeResult == 0 ? s_zeroIntTask : Task.FromResult(cumulativeResult);
-		}// CommitQueryBatchAsync()
+					if (localTransaction != null)
+					{
+						await localTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+					}
+				}// localTransaction
+			}
+			catch (Exception ex) when (ambientTransaction != null)
+			{
+				RollbackAmbientTransaction(ambientTransaction, ex);
+				throw;
+			}
+
+			return cumulativeResult;
+		}// CommitQueryBatchCoreAsync()
 		#endregion
 
 		#region InternalQueryMultipleAsync()
@@ -276,30 +313,59 @@ namespace SecurityDriven.TinyORM
 			[CallerLineNumber] int callerLineNumber = 0
 		) where TParamType : class
 		{
-			var ambientTransaction = Transaction.Current;
-			using (var ts = DbContext.CreateTransactionScope(ambientTransaction, commandTimeout))
+			if (commandTimeout.HasValue && commandTimeout.GetValueOrDefault() < 0)
 			{
-				using (var connLease = this.GetConnectionLease(ambientTransaction))
+				ThrowArgumentOutOfRangeException(nameof(commandTimeout));
+			}
+
+			var ambientTransaction = Transaction.Current;
+			try
+			{
+				await using var connLease = this.GetConnectionLease(ambientTransaction);
+				var conn = connLease.Connection;
+
+				if (conn.State != ConnectionState.Open)
 				{
-					var conn = connLease.Connection;
-					using (var comm = new SqlCommand(null, conn))
+					await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+				}
+
+				SqlTransaction localTransaction = null;
+				if (ambientTransaction == null)
+				{
+					localTransaction = (SqlTransaction)await conn.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
+				}
+
+				await using (localTransaction)
+				{
+					List<List<RowStore>> result;
+					await using (var comm = new SqlCommand(null, conn, localTransaction))
 					{
 						comm.Setup(sql, param, GetCallerIdentityBytes(), commandTimeout, sqlTextOnly, callerMemberName, callerFilePath, callerLineNumber);
 
-						if (conn.State != ConnectionState.Open)
-						{
-							await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
-						}
+						await using var reader = await comm.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken).ConfigureAwait(false);
+						result = new List<List<RowStore>>(4);
+						int resultSetId = 0;
 
-						using (var reader = await comm.ExecuteReaderAsync(CommandBehavior.Default, cancellationToken).ConfigureAwait(false))
+						do
 						{
-							var result = await FetchMultipleRowStoreResultSetsAsync(reader, cancellationToken).ConfigureAwait(false);
-							ts.Complete();
-							return result;
-						}//reader
-					}//comm
-				}//connLease
-			}//ts
+							var rowStoreList = await FetchSingleRowStoreResultSetAsync(reader, resultSetId++, cancellationToken).ConfigureAwait(false);
+							result.Add(rowStoreList);
+						} while (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false));
+					}// comm
+
+					if (localTransaction != null)
+					{
+						await localTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+					}
+
+					return result;
+				}// localTransaction
+			}
+			catch (Exception ex) when (ambientTransaction != null)
+			{
+				RollbackAmbientTransaction(ambientTransaction, ex);
+				throw;
+			}
 		}// InternalQueryMultipleAsync<TParamType>()
 		#endregion
 
@@ -315,33 +381,72 @@ namespace SecurityDriven.TinyORM
 			[CallerLineNumber] int callerLineNumber = 0
 		) where TParamType : class
 		{
-			var ambientTransaction = Transaction.Current;
-			using (var ts = DbContext.CreateTransactionScope(ambientTransaction, commandTimeout))
+			if (commandTimeout.HasValue && commandTimeout.GetValueOrDefault() < 0)
 			{
-				using (var connLease = this.GetConnectionLease(ambientTransaction))
+				ThrowArgumentOutOfRangeException(nameof(commandTimeout));
+			}
+
+			var ambientTransaction = Transaction.Current;
+			try
+			{
+				await using var connLease = this.GetConnectionLease(ambientTransaction);
+				var conn = connLease.Connection;
+
+				if (conn.State != ConnectionState.Open)
 				{
-					var conn = connLease.Connection;
-					using (var comm = new SqlCommand(null, conn))
+					await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+				}
+
+				SqlTransaction localTransaction = null;
+				if (ambientTransaction == null)
+				{
+					localTransaction = (SqlTransaction)await conn.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
+				}
+
+				await using (localTransaction)
+				{
+					List<RowStore> result;
+					await using (var comm = new SqlCommand(null, conn, localTransaction))
 					{
 						comm.Setup(sql, param, GetCallerIdentityBytes(), commandTimeout, sqlTextOnly, callerMemberName, callerFilePath, callerLineNumber);
 
-						if (conn.State != ConnectionState.Open)
+						await using var reader = await comm.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken).ConfigureAwait(false);
+						if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
 						{
-							await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+							result = new List<RowStore>(0);
 						}
-
-						using (var reader = await comm.ExecuteReaderAsync(CommandBehavior.SingleResult, cancellationToken).ConfigureAwait(false))
+						else
 						{
-							var result = await FetchSingleRowStoreResultSetAsync(reader, cancellationToken: cancellationToken).ConfigureAwait(false);
-							ts.Complete();
-							return result;
-						}//reader
-					}//comm
-				}//connLease
-			}//ts
+							result = new List<RowStore>(capacity: 8);
+							var resultSchema = ResultSetSchema.GetOrCreate(reader, resultSetId: 0);
+							int fieldCount = resultSchema.FieldNames.Length;
+
+							do
+							{
+								var rowValues = new object[fieldCount + 1];
+								rowValues[fieldCount] = resultSchema;
+								reader.GetValues(rowValues);
+								result.Add(new RowStore(rowValues));
+							} while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false));
+						}
+					}// comm
+
+					if (localTransaction != null)
+					{
+						await localTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+					}
+
+					return result;
+				}// localTransaction
+			}
+			catch (Exception ex) when (ambientTransaction != null)
+			{
+				RollbackAmbientTransaction(ambientTransaction, ex);
+				throw;
+			}
 		}// InternalQueryAsync<TParamType>()
 
-		// entity-returning fused fast-path
+		// Zero-boxing entity-returning fused fast-path
 		public async Task<List<T>> InternalQueryAsync<TParamType, T>(
 			string sql,
 			TParamType param,
@@ -354,105 +459,80 @@ namespace SecurityDriven.TinyORM
 			[CallerLineNumber] int callerLineNumber = 0
 		) where TParamType : class where T : class, new()
 		{
-			var ambientTransaction = Transaction.Current;
-			using (var ts = DbContext.CreateTransactionScope(ambientTransaction, commandTimeout))
+			if (commandTimeout.HasValue && commandTimeout.GetValueOrDefault() < 0)
 			{
-				using (var connLease = this.GetConnectionLease(ambientTransaction))
+				ThrowArgumentOutOfRangeException(nameof(commandTimeout));
+			}
+
+			var ambientTransaction = Transaction.Current;
+			try
+			{
+				await using var connLease = this.GetConnectionLease(ambientTransaction);
+				var conn = connLease.Connection;
+
+				if (conn.State != ConnectionState.Open)
 				{
-					var conn = connLease.Connection;
-					using (var comm = new SqlCommand(null, conn))
+					await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+				}
+
+				SqlTransaction localTransaction = null;
+				if (ambientTransaction == null)
+				{
+					localTransaction = (SqlTransaction)await conn.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
+				}
+
+				await using (localTransaction)
+				{
+					List<T> result;
+					await using (var comm = new SqlCommand(null, conn, localTransaction))
 					{
 						comm.Setup(sql, param, GetCallerIdentityBytes(), commandTimeout, sqlTextOnly, callerMemberName, callerFilePath, callerLineNumber);
 
-						if (conn.State != ConnectionState.Open)
+						await using var reader = await comm.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken).ConfigureAwait(false);
+						if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
 						{
-							await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+							result = new List<T>(0);
 						}
-
-						using (var reader = await comm.ExecuteReaderAsync(CommandBehavior.SingleResult, cancellationToken).ConfigureAwait(false))
+						else
 						{
-							var result = await FetchSingleEntityResultSetAsync<T>(reader, entityFactory ?? New<T>.Instance, cancellationToken).ConfigureAwait(false);
-							ts.Complete();
-							return result;
-						}//reader
-					}//comm
-				}//connLease
-			}//ts
-		}// InternalQueryAsync<TParamType, T>()
-		#endregion
+							var entry = SqlDataReaderDeserializer.GetEntry<T>(reader);
+							result = new List<T>(capacity: 8);
 
-		#region FetchSingleEntityResultSetAsync()
-		internal static async Task<List<T>> FetchSingleEntityResultSetAsync<T>(SqlDataReader reader, Func<T> entityFactory, CancellationToken cancellationToken = default) where T : class, new()
-		{
-			if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-			{
-				return new List<T>(0);
-			}
+							if (entityFactory == null)
+							{
+								var materialize = entry.CreateAndPopulate;
+								do
+								{
+									result.Add(materialize(reader));
+								} while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false));
+							}
+							else
+							{
+								var populate = entry.GetPopulator();
+								do
+								{
+									var entity = entityFactory();
+									populate(reader, entity);
+									result.Add(entity);
+								} while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false));
+							}
+						}
+					}// comm
 
-			var rowStoreList = new List<T>(capacity: 8);
-			var rowEntity = entityFactory();
-			int fieldCount = reader.FieldCount;
-
-			var rowValues = new object[fieldCount];
-			reader.GetValues(rowValues);
-
-			var slots = new SetterSlot<T>[fieldCount];
-			int slotCount = 0;
-			var setters = ReflectionHelper_Setter<T>.Setters;
-			for (int i = 0; i < fieldCount; ++i)
-			{
-				var fieldName = reader.GetName(i);
-				if (setters.TryGetValue(fieldName, out var setter))
-				{
-					setter(rowEntity, rowValues[i]);
-					slots[slotCount++] = new SetterSlot<T>(i, setter);
-				}
-			}//for
-
-			rowStoreList.Add(rowEntity);
-
-			if (slotCount == 0)
-			{
-				while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-				{
-					rowStoreList.Add(entityFactory());
-				}//while
-			}
-			else
-			{
-				while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-				{
-					rowEntity = entityFactory();
-					reader.GetValues(rowValues);
-
-					for (int i = 0; i < slotCount; ++i)
+					if (localTransaction != null)
 					{
-						ref readonly var slot = ref slots[i];
-						slot.Setter(rowEntity, rowValues[slot.ColumnIndex]);
-					}//for
+						await localTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+					}
 
-					rowStoreList.Add(rowEntity);
-				}//while
+					return result;
+				}// localTransaction
 			}
-
-			return rowStoreList;
-		}// FetchSingleEntityResultSetAsync()
-		#endregion
-
-		#region FetchMultipleRowStoreResultSetsAsync()
-		internal static async Task<List<List<RowStore>>> FetchMultipleRowStoreResultSetsAsync(SqlDataReader reader, CancellationToken cancellationToken = default)
-		{
-			var resultSetList = new List<List<RowStore>>(4);
-			int resultSetId = 0;
-
-			do
+			catch (Exception ex) when (ambientTransaction != null)
 			{
-				var rowStoreList = await FetchSingleRowStoreResultSetAsync(reader, resultSetId++, cancellationToken).ConfigureAwait(false);
-				resultSetList.Add(rowStoreList);
-			} while (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false));
-
-			return resultSetList;
-		}// FetchMultipleRowStoreResultSetsAsync()
+				RollbackAmbientTransaction(ambientTransaction, ex);
+				throw;
+			}
+		}// InternalQueryAsync<TParamType, T>()
 		#endregion
 
 		#region FetchSingleRowStoreResultSetAsync()
@@ -464,36 +544,16 @@ namespace SecurityDriven.TinyORM
 			}
 
 			var rowStoreList = new List<RowStore>(capacity: 8);
-			int fieldCount = reader.FieldCount;
-			var fieldMap = new Dictionary<string, int>(fieldCount, StringComparer.Ordinal);
-			var fieldNames = new string[fieldCount];
-			for (int i = 0; i < fieldNames.Length; ++i)
-			{
-				string fieldName = reader.GetName(i);
-#if NETCOREAPP2_0_OR_GREATER || NETSTANDARD2_1_OR_GREATER
-				fieldMap.TryAdd(fieldName, i);
-#else
-				if (!fieldMap.ContainsKey(fieldName))
-				{
-					fieldMap.Add(fieldName, i);
-				}
-#endif
-				fieldNames[i] = fieldName;
-			}//for
-			var resultSchema = new ResultSetSchema(resultSetId, fieldMap, fieldNames);
+			var resultSchema = ResultSetSchema.GetOrCreate(reader, resultSetId);
+			int fieldCount = resultSchema.FieldNames.Length;
 
-			var rowValues = new object[fieldCount + 1];
-			rowValues[fieldCount] = resultSchema;
-			reader.GetValues(rowValues);
-			rowStoreList.Add(new RowStore(rowValues));
-
-			while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+			do
 			{
-				rowValues = new object[fieldCount + 1];
+				var rowValues = new object[fieldCount + 1];
 				rowValues[fieldCount] = resultSchema;
 				reader.GetValues(rowValues);
 				rowStoreList.Add(new RowStore(rowValues));
-			}//while
+			} while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false));
 
 			return rowStoreList;
 		}// FetchSingleRowStoreResultSetAsync()
@@ -505,38 +565,6 @@ namespace SecurityDriven.TinyORM
 			IsolationLevel = System.Transactions.IsolationLevel.ReadCommitted,
 			Timeout = TimeSpan.FromSeconds(90)
 		};
-
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		static TransactionScope CreateTransactionScope(Transaction currentTransaction, int? commandTimeout)
-		{
-			TransactionOptions options;
-			if (commandTimeout == null)
-			{
-				options = defaultTransactionOptions;
-			}
-			else
-			{
-				int timeout = commandTimeout.Value;
-				if (timeout < 0) ThrowArgumentOutOfRangeException(nameof(commandTimeout));
-
-				options = new TransactionOptions
-				{
-					IsolationLevel = defaultTransactionOptions.IsolationLevel,
-					Timeout = timeout == 0 ? TransactionManager.MaximumTimeout : TimeSpan.FromSeconds(timeout)
-				};
-			}
-
-			if (currentTransaction == null || currentTransaction.IsolationLevel == options.IsolationLevel)
-			{
-				return new TransactionScope(TransactionScopeOption.Required, options, TransactionScopeAsyncFlowOption.Enabled);
-			}
-
-			return new TransactionScope(
-				TransactionScopeOption.Required,
-				new TransactionOptions { IsolationLevel = currentTransaction.IsolationLevel, Timeout = options.Timeout },
-				TransactionScopeAsyncFlowOption.Enabled
-			);
-		}// CreateTransactionScope(Transaction, int?)
 
 		/// <summary>
 		/// Creates a new TransactionScope if none exists, or joins an existing one.
@@ -574,6 +602,65 @@ namespace SecurityDriven.TinyORM
 				TransactionScopeAsyncFlowOption.Enabled
 			);
 		}// CreateTransactionScope()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static void RollbackAmbientTransaction(Transaction ambientTransaction, Exception ex)
+		{
+			try
+			{
+				ambientTransaction.Rollback(ex);
+			}
+			catch { }
+
+			ConnectionCache.CleanupTransaction(ambientTransaction);
+		}// RollbackAmbientTransaction()
+		#endregion
+
+		#region External SqlConnection / Dapper Transaction Interop
+		/// <summary>
+		/// Binds an externally managed <see cref="SqlConnection"/> (e.g., from Dapper or ADO.NET) to the current
+		/// ambient <see cref="TransactionScope"/> so TinyORM queries reuse it without disposing it or triggering MSDTC promotion.
+		/// </summary>
+		public void AttachAmbientConnection(SqlConnection connection)
+		{
+			if (connection == null) ThrowArgumentNullException(nameof(connection));
+			ConnectionCache.AttachExternalConnection(this, Transaction.Current, connection);
+		}// AttachAmbientConnection()
+
+		/// <summary>
+		/// Executes a delegate (e.g., Dapper or vanilla ADO.NET) against TinyORM's open, transaction-enlisted
+		/// <see cref="SqlConnection"/> without transferring connection ownership or triggering MSDTC promotion.
+		/// </summary>
+		public async Task<TResult> WithAmbientConnectionAsync<TResult>(
+			Func<SqlConnection, CancellationToken, Task<TResult>> actionAsync,
+			CancellationToken cancellationToken = default)
+		{
+			if (actionAsync == null) ThrowArgumentNullException(nameof(actionAsync));
+
+			var ambientTransaction = Transaction.Current;
+			using var ts = ambientTransaction == null ? CreateTransactionScope() : null;
+			var activeTransaction = ambientTransaction ?? Transaction.Current;
+
+			try
+			{
+				await using var connLease = this.GetConnectionLease(activeTransaction);
+				var conn = connLease.Connection;
+
+				if (conn.State != ConnectionState.Open)
+				{
+					await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+				}
+
+				var result = await actionAsync(conn, cancellationToken).ConfigureAwait(false);
+				ts?.Complete();
+				return result;
+			}
+			catch (Exception ex) when (ambientTransaction != null)
+			{
+				RollbackAmbientTransaction(ambientTransaction, ex);
+				throw;
+			}
+		}// WithAmbientConnectionAsync<TResult>()
 		#endregion
 
 		#region CallerIdentity
@@ -593,7 +680,7 @@ namespace SecurityDriven.TinyORM
 		}// CallerIdentityDelegate
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		byte[] GetCallerIdentityBytes() => Volatile.Read(ref this.callerIdentityDelegate)?.Invoke()?.UserIdAsBytes ?? Util.ZeroLengthArray<byte>.Value;
+		byte[] GetCallerIdentityBytes() => Volatile.Read(ref this.callerIdentityDelegate)?.Invoke()?.UserIdAsBytes ?? Array.Empty<byte>();
 		#endregion
 
 		#region Connection-related
@@ -623,35 +710,55 @@ namespace SecurityDriven.TinyORM
 			[CallerMemberName] string callerMemberName = null,
 			[CallerFilePath] string callerFilePath = null,
 			[CallerLineNumber] int callerLineNumber = 0
-		) where TParamType : class
+			) where TParamType : class
 		{
 			if (actionAsync == null) ThrowArgumentNullException(nameof(actionAsync));
-
-			bool result;
-			var ambientTransaction = Transaction.Current;
-			using (var ts = DbContext.CreateTransactionScope(ambientTransaction, commandTimeout))
+			if (commandTimeout.HasValue && commandTimeout.GetValueOrDefault() < 0)
 			{
-				using (var connLease = this.GetConnectionLease(ambientTransaction))
+				ThrowArgumentOutOfRangeException(nameof(commandTimeout));
+			}
+
+			var ambientTransaction = Transaction.Current;
+			try
+			{
+				await using var connLease = this.GetConnectionLease(ambientTransaction);
+				var conn = connLease.Connection;
+
+				if (conn.State != ConnectionState.Open)
 				{
-					var conn = connLease.Connection;
-					using (var comm = new SqlCommand(null, conn))
+					await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+				}
+
+				SqlTransaction localTransaction = null;
+				if (ambientTransaction == null)
+				{
+					localTransaction = (SqlTransaction)await conn.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
+				}
+
+				await using (localTransaction)
+				{
+					bool result;
+					await using (var comm = new SqlCommand(null, conn, localTransaction))
 					{
 						comm.Setup(sql, param, GetCallerIdentityBytes(), commandTimeout, sqlTextOnly, callerMemberName, callerFilePath, callerLineNumber);
 
-						if (conn.State != ConnectionState.Open)
-						{
-							await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
-						}
+						await using var reader = await comm.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken).ConfigureAwait(false);
+						result = await actionAsync(reader, cancellationToken).ConfigureAwait(false);
+					}// comm
 
-						using (var reader = await comm.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken).ConfigureAwait(false))
-						{
-							result = await actionAsync(reader, cancellationToken).ConfigureAwait(false);
-						}//reader
-					}//comm
-					ts.Complete();
-				}//connLease
-			}//ts
-			return result;
+					if (localTransaction != null)
+					{
+						await localTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+					}
+
+					return result;
+				}// localTransaction
+			}
+			catch (Exception ex) when (ambientTransaction != null)
+			{
+				RollbackAmbientTransaction(ambientTransaction, ex);
+				throw;
+			}
 		}// SequentialReaderAsync<TParamType>()
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]

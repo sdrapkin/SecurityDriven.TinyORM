@@ -1,8 +1,6 @@
 ﻿using System;
-#if NETCOREAPP3_0_OR_GREATER
 using System.Buffers.Binary;
 using System.Numerics;
-#endif
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -21,17 +19,13 @@ namespace SecurityDriven.TinyORM.Helpers
 
 		static long s_lastTimestamp;
 
-#if !(NETSTANDARD2_1_OR_GREATER || NETCOREAPP2_1_OR_GREATER)
-		static readonly RandomNumberGenerator s_rng = RandomNumberGenerator.Create();
-#endif
-
 		[ThreadStatic]
 		static RandomBuffer t_randomBuffer;
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public static Guid NewSequentialGuid()
 		{
-			var guidStruct = default(GuidStruct);
+			Unsafe.SkipInit(out GuidStruct guidStruct);
 			guidStruct.Low64 = NextRandomInt64();
 			WriteTimestamp(ref guidStruct, NextMonotonicTimestamp());
 			return guidStruct.Value;
@@ -55,7 +49,8 @@ namespace SecurityDriven.TinyORM.Helpers
 			long timestamp = utc.Ticks - UuidStartTicks;
 			if (timestamp < 0) ThrowTimestampOutOfRangeException(nameof(utc));
 
-			var guidStruct = default(GuidStruct);
+			Unsafe.SkipInit(out GuidStruct guidStruct);
+			guidStruct.Low64 = 0L;
 			WriteTimestamp(ref guidStruct, timestamp);
 			return guidStruct.Value;
 		}// LowerGuidForDateTimeUtc()
@@ -69,7 +64,8 @@ namespace SecurityDriven.TinyORM.Helpers
 			long timestamp = utc.Ticks - UuidStartTicks;
 			if (timestamp < 0) ThrowTimestampOutOfRangeException(nameof(utc));
 
-			var guidStruct = new GuidStruct { Low64 = -1L };
+			Unsafe.SkipInit(out GuidStruct guidStruct);
+			guidStruct.Low64 = -1L;
 			WriteTimestamp(ref guidStruct, timestamp);
 			return guidStruct.Value;
 		}// UpperGuidForDateTimeUtc()
@@ -103,7 +99,7 @@ namespace SecurityDriven.TinyORM.Helpers
 				if ((uint)offset <= (uint)(RANDOM_BUFFER_BYTES - sizeof(long)))
 				{
 					rb.Offset = offset + sizeof(long);
-					return BitConverter.ToInt64(rb.Bytes, offset);
+					return Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(rb.Bytes), (nint)offset));
 				}
 			}
 
@@ -119,26 +115,21 @@ namespace SecurityDriven.TinyORM.Helpers
 				t_randomBuffer = rb;
 			}
 
-#if NETSTANDARD2_1_OR_GREATER || NETCOREAPP2_1_OR_GREATER
 			RandomNumberGenerator.Fill(rb.Bytes);
-#else
-			s_rng.GetBytes(rb.Bytes);
-#endif
 			rb.Offset = sizeof(long);
-			return BitConverter.ToInt64(rb.Bytes, 0);
+			return Unsafe.ReadUnaligned<long>(ref MemoryMarshal.GetArrayDataReference(rb.Bytes));
 		}// NextRandomInt64Slow()
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		static void WriteTimestamp(ref GuidStruct guidStruct, long timestamp)
 		{
-#if NETCOREAPP3_0_OR_GREATER
 			if (BitConverter.IsLittleEndian)
 			{
 				ulong tagged = ((ulong)timestamp & TIMESTAMP_MASK) | VERSION_1_BITS;
 				guidStruct.High64 = BitOperations.RotateLeft(BinaryPrimitives.ReverseEndianness(tagged), 16);
 				return;
 			}
-#endif
+
 			guidStruct.B8 = (byte)(timestamp >> 8);
 			guidStruct.B9 = (byte)timestamp;
 			guidStruct.BA = (byte)(((timestamp >> 56) & 0x0F) | 0x10);
@@ -152,13 +143,12 @@ namespace SecurityDriven.TinyORM.Helpers
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		static long ReadTimestamp(in GuidStruct guidStruct)
 		{
-#if NETCOREAPP3_0_OR_GREATER
 			if (BitConverter.IsLittleEndian)
 			{
 				ulong reversed = BitOperations.RotateRight(guidStruct.High64, 16);
 				return (long)(BinaryPrimitives.ReverseEndianness(reversed) & TIMESTAMP_MASK);
 			}
-#endif
+
 			return ((long)(guidStruct.BA & 0x0F) << 56)
 				| ((long)guidStruct.BB << 48)
 				| ((long)guidStruct.BC << 40)
@@ -206,5 +196,5 @@ namespace SecurityDriven.TinyORM.Helpers
 			public byte BF;
 		}// struct GuidStruct
 		#endregion
-	}//class SequentialGuid
+	}// class SequentialGuid
 }//ns

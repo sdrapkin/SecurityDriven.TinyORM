@@ -1,7 +1,8 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Linq.Expressions;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 
 namespace SecurityDriven.TinyORM.Utils
@@ -23,53 +24,68 @@ namespace SecurityDriven.TinyORM.Utils
 
 	public static class ReflectionHelper_Shared
 	{
-		static readonly Type s_ObjectType = typeof(object);
-		static readonly ConstantExpression s_DbNullValue = Expression.Constant(DBNull.Value, s_ObjectType);
-		static readonly ConstantExpression s_NullObject = Expression.Constant(null, s_ObjectType);
-
-		static readonly ConstructorInfo s_ValueTupleCtor = typeof(ValueTuple<object, Type>).GetConstructor(new[] { s_ObjectType, typeof(Type) });
-		static readonly Type s_ParamDictType = typeof(Dictionary<string, (object, Type)>);
-		static readonly ConstructorInfo s_ParamDictCtor = s_ParamDictType.GetConstructor(new[] { typeof(int), typeof(IEqualityComparer<string>) });
-		static readonly MethodInfo s_ParamDictAddMethod = s_ParamDictType.GetMethod(nameof(Dictionary<string, (object, Type)>.Add), new[] { typeof(string), typeof((object, Type)) });
-
 		public const BindingFlags propertyBindingFlags = (BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
 		public const string PARAM_PREFIX = "@";
+
+		static readonly ConcurrentDictionary<Type, Func<object, Dictionary<string, (object, Type)>>> s_runtimeObjToDict = new(Util.FastTypeComparer.Instance);
+		static readonly ConcurrentDictionary<Type, Func<object, Dictionary<string, (object, Type)>>> s_runtimeObjToDictParam = new(Util.FastTypeComparer.Instance);
+		static readonly Func<Type, Func<object, Dictionary<string, (object, Type)>>> s_createRuntimeObjToDict = static t => CreateRuntimeObjectToDictionaryDelegate(t, string.Empty);
+		static readonly Func<Type, Func<object, Dictionary<string, (object, Type)>>> s_createRuntimeObjToDictParam = static t => CreateRuntimeObjectToDictionaryDelegate(t, PARAM_PREFIX);
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public static Dictionary<string, (object, Type)> ObjectToDictionary<T>(T obj) where T : class
 		{
-			if (obj == null) ThrowArgumentNullException(nameof(obj));
-			return ObjectToDictionaryCache<T>.Convert(obj);
+			ArgumentNullException.ThrowIfNull(obj);
+			if (typeof(T).IsSealed || (typeof(T) != ILGen.ObjectType && object.ReferenceEquals(obj.GetType(), typeof(T))))
+			{
+				return ObjectToDictionaryCache<T>.Convert(obj);
+			}
+			return s_runtimeObjToDict.GetOrAdd(obj.GetType(), s_createRuntimeObjToDict)(obj);
 		}// ObjectToDictionary<T>()
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public static Dictionary<string, (object, Type)> ObjectToDictionary_Parameterized<T>(T obj) where T : class
 		{
-			if (obj == null) ThrowArgumentNullException(nameof(obj));
-			return ObjectToDictionaryParameterizedCache<T>.Convert(obj);
+			ArgumentNullException.ThrowIfNull(obj);
+			if (typeof(T).IsSealed || (typeof(T) != ILGen.ObjectType && object.ReferenceEquals(obj.GetType(), typeof(T))))
+			{
+				return ObjectToDictionaryParameterizedCache<T>.Convert(obj);
+			}
+			return s_runtimeObjToDictParam.GetOrAdd(obj.GetType(), s_createRuntimeObjToDictParam)(obj);
 		}// ObjectToDictionary_Parameterized<T>()
 
 		internal static PropertyGetter<T>[] GetPropertyGetterArray<T>(Type type, string prefix = "") where T : class
 		{
 			var props = GetDistinctProperties(type, forSetter: false);
 			int count = props.Length;
-			if (count == 0) return Util.ZeroLengthArray<PropertyGetter<T>>.Value;
+			if (count == 0) return Array.Empty<PropertyGetter<T>>();
 
 			var result = new PropertyGetter<T>[count];
-			var pInstance = Expression.Parameter(type, "instance");
-			var paramArray = new[] { pInstance };
+			var paramType = typeof(T);
+			bool needsCast = type != paramType;
 			bool hasPrefix = !string.IsNullOrEmpty(prefix);
 
 			for (int i = 0; i < count; ++i)
 			{
 				var p = props[i];
 				var getMethod = p.GetGetMethod(nonPublic: true);
-				Expression call = Expression.Call(pInstance, getMethod);
-				Expression body = (p.PropertyType == s_ObjectType) ? call : Expression.Convert(call, s_ObjectType);
-				var getter = Expression.Lambda<Func<T, object>>(body, paramArray).Compile();
+
+				var dm = new DynamicMethod(
+					name: "TinyORM_Get_" + type.Name + "_" + p.Name,
+					returnType: ILGen.ObjectType,
+					parameterTypes: [paramType],
+					m: typeof(ReflectionHelper_Shared).Module,
+					skipVisibility: true);
+
+				var il = dm.GetILGenerator();
+				il.Emit(OpCodes.Ldarg_0);
+				if (needsCast) il.Emit(OpCodes.Castclass, type);
+				ILGen.EmitInstanceCall(il, getMethod, targetKnownNonNull: true);
+				if (p.PropertyType.IsValueType) il.Emit(OpCodes.Box, p.PropertyType);
+				il.Emit(OpCodes.Ret);
 
 				string name = hasPrefix ? prefix + p.Name : p.Name;
-				result[i] = new PropertyGetter<T>(name, p.PropertyType, getter);
+				result[i] = new PropertyGetter<T>(name, p.PropertyType, dm.CreateDelegate<Func<T, object>>());
 			}//for
 
 			return result;
@@ -82,22 +98,34 @@ namespace SecurityDriven.TinyORM.Utils
 			var dictionary = new Dictionary<string, Func<T, (object, Type)>>(count, StringComparer.Ordinal);
 			if (count == 0) return dictionary;
 
-			var pInstance = Expression.Parameter(type, "instance");
-			var parameterExpressionArray = new[] { pInstance };
-			var expressionArrayOf2 = new Expression[2];
+			var paramType = typeof(T);
+			bool needsCast = type != paramType;
 			bool hasPrefix = !string.IsNullOrEmpty(prefix);
 
 			for (int i = 0; i < count; ++i)
 			{
 				var p = props[i];
 				var getMethod = p.GetGetMethod(nonPublic: true);
-				Expression call = Expression.Call(pInstance, getMethod);
-				expressionArrayOf2[0] = (p.PropertyType == s_ObjectType) ? call : Expression.Convert(call, s_ObjectType);
-				expressionArrayOf2[1] = Expression.Constant(p.PropertyType);
 
-				var valueTupleBody = Expression.New(s_ValueTupleCtor, expressionArrayOf2);
+				var dm = new DynamicMethod(
+					name: "TinyORM_GetTuple_" + type.Name + "_" + p.Name,
+					returnType: typeof((object, Type)),
+					parameterTypes: [paramType],
+					m: typeof(ReflectionHelper_Shared).Module,
+					skipVisibility: true);
+
+				var il = dm.GetILGenerator();
+				il.Emit(OpCodes.Ldarg_0);
+				if (needsCast) il.Emit(OpCodes.Castclass, type);
+				ILGen.EmitInstanceCall(il, getMethod, targetKnownNonNull: true);
+				if (p.PropertyType.IsValueType) il.Emit(OpCodes.Box, p.PropertyType);
+				il.Emit(OpCodes.Ldtoken, p.PropertyType);
+				il.Emit(OpCodes.Call, ILGen.GetTypeFromHandleMethod);
+				il.Emit(OpCodes.Newobj, ILGen.ValueTupleObjectTypeCtor);
+				il.Emit(OpCodes.Ret);
+
 				string key = hasPrefix ? prefix + p.Name : p.Name;
-				dictionary.Add(key, Expression.Lambda<Func<T, (object, Type)>>(valueTupleBody, parameterExpressionArray).Compile());
+				dictionary.Add(key, dm.CreateDelegate<Func<T, (object, Type)>>());
 			}//for
 
 			return dictionary;
@@ -110,11 +138,8 @@ namespace SecurityDriven.TinyORM.Utils
 			var dictionary = new Dictionary<string, Action<T, object>>(count, StringComparer.Ordinal);
 			if (count == 0) return dictionary;
 
-			var pInstance = Expression.Parameter(type, "instance");
-			var pValue = Expression.Parameter(s_ObjectType, "value");
-			var instanceAndValue = new[] { pInstance, pValue };
-			var dbNullCheck = Expression.ReferenceEqual(pValue, s_DbNullValue);
-			var nullOrDbNullCheck = Expression.OrElse(Expression.ReferenceEqual(pValue, s_NullObject), dbNullCheck);
+			var paramType = typeof(T);
+			bool needsCast = type != paramType;
 
 			for (int i = 0; i < count; ++i)
 			{
@@ -122,58 +147,82 @@ namespace SecurityDriven.TinyORM.Utils
 				var propertyType = p.PropertyType;
 				var setMethod = p.GetSetMethod(nonPublic: true);
 
-				Expression convertedValue;
-				if (propertyType == s_ObjectType)
+				var dm = new DynamicMethod(
+					name: "TinyORM_Set_" + type.Name + "_" + p.Name,
+					returnType: typeof(void),
+					parameterTypes: [paramType, ILGen.ObjectType],
+					m: typeof(ReflectionHelper_Shared).Module,
+					skipVisibility: true);
+
+				var il = dm.GetILGenerator();
+				var setLabel = il.DefineLabel();
+
+				il.Emit(OpCodes.Ldarg_0);
+				if (needsCast) il.Emit(OpCodes.Castclass, type);
+
+				if (propertyType == ILGen.ObjectType)
 				{
-					convertedValue = Expression.Condition(dbNullCheck, s_NullObject, pValue);
+					il.Emit(OpCodes.Ldarg_1);
+					il.Emit(OpCodes.Dup);
+					il.Emit(OpCodes.Ldsfld, ILGen.DbNullValueField);
+					il.Emit(OpCodes.Bne_Un_S, setLabel);
+					il.Emit(OpCodes.Pop);
+					il.Emit(OpCodes.Ldnull);
 				}
 				else if (!propertyType.IsValueType)
 				{
-					convertedValue = Expression.Condition(
-						dbNullCheck,
-						Expression.Default(propertyType),
-						Expression.Convert(pValue, propertyType));
+					var isNullLabel = il.DefineLabel();
+					il.Emit(OpCodes.Ldarg_1);
+					il.Emit(OpCodes.Ldsfld, ILGen.DbNullValueField);
+					il.Emit(OpCodes.Beq_S, isNullLabel);
+
+					il.Emit(OpCodes.Ldarg_1);
+					il.Emit(OpCodes.Castclass, propertyType);
+					il.Emit(OpCodes.Br_S, setLabel);
+
+					il.MarkLabel(isNullLabel);
+					il.Emit(OpCodes.Ldnull);
 				}
 				else
 				{
+					var isNullLabel = il.DefineLabel();
+					il.Emit(OpCodes.Ldarg_1);
+					il.Emit(OpCodes.Brfalse_S, isNullLabel);
+
+					il.Emit(OpCodes.Ldarg_1);
+					il.Emit(OpCodes.Ldsfld, ILGen.DbNullValueField);
+					il.Emit(OpCodes.Beq_S, isNullLabel);
+
 					var nullableUnderlying = Nullable.GetUnderlyingType(propertyType);
-					Expression nonNullValue;
+					il.Emit(OpCodes.Ldarg_1);
 
 					if (nullableUnderlying != null)
 					{
-						if (nullableUnderlying.IsEnum)
-						{
-							var enumUnderlying = Enum.GetUnderlyingType(nullableUnderlying);
-							nonNullValue = Expression.Convert(
-								Expression.Convert(Expression.Convert(pValue, enumUnderlying), nullableUnderlying),
-								propertyType);
-						}
-						else
-						{
-							nonNullValue = Expression.Convert(Expression.Convert(pValue, nullableUnderlying), propertyType);
-						}
+						var unboxType = nullableUnderlying.IsEnum ? Enum.GetUnderlyingType(nullableUnderlying) : nullableUnderlying;
+						il.Emit(OpCodes.Unbox_Any, unboxType);
+						il.Emit(OpCodes.Newobj, propertyType.GetConstructor([nullableUnderlying]));
 					}
 					else if (propertyType.IsEnum)
 					{
-						var enumUnderlying = Enum.GetUnderlyingType(propertyType);
-						nonNullValue = Expression.Convert(Expression.Convert(pValue, enumUnderlying), propertyType);
+						il.Emit(OpCodes.Unbox_Any, Enum.GetUnderlyingType(propertyType));
 					}
 					else
 					{
-						nonNullValue = Expression.Convert(pValue, propertyType);
+						il.Emit(OpCodes.Unbox_Any, propertyType);
 					}
 
-					convertedValue = Expression.Condition(
-						nullOrDbNullCheck,
-						Expression.Default(propertyType),
-						nonNullValue);
+					il.Emit(OpCodes.Br_S, setLabel);
+
+					il.MarkLabel(isNullLabel);
+					Dictionary<Type, LocalBuilder> defaultLocals = null;
+					ILGen.EmitLoadDefault(il, propertyType, ref defaultLocals);
 				}
 
-				var setter = Expression.Lambda<Action<T, object>>(
-					Expression.Call(pInstance, setMethod, convertedValue),
-					instanceAndValue).Compile();
+				il.MarkLabel(setLabel);
+				ILGen.EmitInstanceCall(il, setMethod, targetKnownNonNull: false);
+				il.Emit(OpCodes.Ret);
 
-				dictionary.Add(p.Name, setter);
+				dictionary.Add(p.Name, dm.CreateDelegate<Action<T, object>>());
 			}//for
 
 			return dictionary;
@@ -181,13 +230,13 @@ namespace SecurityDriven.TinyORM.Utils
 
 		internal static PropertyInfo[] GetDistinctProperties(Type type, bool forSetter)
 		{
-			if (type.ContainsGenericParameters) return Util.ZeroLengthArray<PropertyInfo>.Value;
+			if (type.ContainsGenericParameters) return Array.Empty<PropertyInfo>();
 
 			var source = type.GetProperties(propertyBindingFlags);
 			int sourceLength = source.Length;
-			if (sourceLength == 0) return Util.ZeroLengthArray<PropertyInfo>.Value;
+			if (sourceLength == 0) return Array.Empty<PropertyInfo>();
 
-			bool canHaveShadowedBaseProperties = type.BaseType != null && type.BaseType != s_ObjectType;
+			bool canHaveShadowedBaseProperties = type.BaseType != null && type.BaseType != ILGen.ObjectType;
 			var result = new PropertyInfo[sourceLength];
 			int count = 0;
 
@@ -225,7 +274,7 @@ namespace SecurityDriven.TinyORM.Utils
 				}//for
 			}
 
-			if (count == 0) return Util.ZeroLengthArray<PropertyInfo>.Value;
+			if (count == 0) return Array.Empty<PropertyInfo>();
 			if (count < sourceLength) Array.Resize(ref result, count);
 			return result;
 		}// GetDistinctProperties()
@@ -247,41 +296,40 @@ namespace SecurityDriven.TinyORM.Utils
 		{
 			var type = typeof(T);
 			var props = GetDistinctProperties(type, forSetter: false);
-			int count = props.Length;
-
-			if (count == 0)
+			if (props.Length == 0)
 			{
 				return static _ => new Dictionary<string, (object, Type)>(0, StringComparer.Ordinal);
 			}
 
-			var pInstance = Expression.Parameter(type, "obj");
-			var vDict = Expression.Variable(s_ParamDictType, "dict");
-			var statements = new Expression[count + 2];
-			bool hasPrefix = !string.IsNullOrEmpty(prefix);
+			var dm = new DynamicMethod(
+				name: "TinyORM_ObjToDict_" + type.Name,
+				returnType: ILGen.ParamDictType,
+				parameterTypes: [type],
+				m: typeof(ReflectionHelper_Shared).Module,
+				skipVisibility: true);
 
-			statements[0] = Expression.Assign(
-				vDict,
-				Expression.New(s_ParamDictCtor, Expression.Constant(count), Expression.Constant(StringComparer.Ordinal)));
-
-			for (int i = 0; i < count; ++i)
-			{
-				var p = props[i];
-				var getMethod = p.GetGetMethod(nonPublic: true);
-				Expression call = Expression.Call(pInstance, getMethod);
-				Expression boxedValue = (p.PropertyType == s_ObjectType) ? call : Expression.Convert(call, s_ObjectType);
-				Expression tupleExpr = Expression.New(s_ValueTupleCtor, boxedValue, Expression.Constant(p.PropertyType));
-				Expression keyExpr = Expression.Constant(hasPrefix ? prefix + p.Name : p.Name);
-
-				statements[i + 1] = Expression.Call(vDict, s_ParamDictAddMethod, keyExpr, tupleExpr);
-			}//for
-
-			statements[count + 1] = vDict;
-			var body = Expression.Block(new[] { vDict }, statements);
-			return Expression.Lambda<Func<T, Dictionary<string, (object, Type)>>>(body, pInstance).Compile();
+			ILGen.EmitObjectToParamDictionary(dm.GetILGenerator(), type, props, prefix, castArg0FromObject: false, hasExtraCapacityArg: false);
+			return dm.CreateDelegate<Func<T, Dictionary<string, (object, Type)>>>();
 		}// CreateObjectToDictionaryDelegate<T>()
 
-		[MethodImpl(MethodImplOptions.NoInlining)]
-		static void ThrowArgumentNullException(string paramName) => throw new ArgumentNullException(paramName);
+		static Func<object, Dictionary<string, (object, Type)>> CreateRuntimeObjectToDictionaryDelegate(Type runtimeType, string prefix)
+		{
+			var props = GetDistinctProperties(runtimeType, forSetter: false);
+			if (props.Length == 0)
+			{
+				return static _ => new Dictionary<string, (object, Type)>(0, StringComparer.Ordinal);
+			}
+
+			var dm = new DynamicMethod(
+				name: "TinyORM_ObjToDictRuntime_" + runtimeType.Name,
+				returnType: ILGen.ParamDictType,
+				parameterTypes: [ILGen.ObjectType],
+				m: typeof(ReflectionHelper_Shared).Module,
+				skipVisibility: true);
+
+			ILGen.EmitObjectToParamDictionary(dm.GetILGenerator(), runtimeType, props, prefix, castArg0FromObject: true, hasExtraCapacityArg: false);
+			return dm.CreateDelegate<Func<object, Dictionary<string, (object, Type)>>>();
+		}// CreateRuntimeObjectToDictionaryDelegate()
 
 		#region ObjectToDictionary caches
 		static class ObjectToDictionaryCache<T> where T : class

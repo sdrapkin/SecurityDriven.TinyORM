@@ -1,8 +1,17 @@
 ﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Data.SqlTypes;
+using System.IO;
+using System.Numerics;
+using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using System.Threading;
+using System.Xml;
+using Microsoft.Data.SqlClient;
+using Microsoft.Data.SqlTypes;
 
 namespace SecurityDriven.TinyORM
 {
@@ -11,12 +20,16 @@ namespace SecurityDriven.TinyORM
 	#region ResultSetSchema
 	public sealed class ResultSetSchema
 	{
+		const int SCHEMA_CACHE_SIZE = 1024; // power of 2
+		static readonly ResultSetSchema[] s_schemaCache = new ResultSetSchema[SCHEMA_CACHE_SIZE];
+		static readonly ResultSetSchema s_emptySchema0 = new ResultSetSchema(0, new Dictionary<string, int>(0, StringComparer.Ordinal), Array.Empty<string>());
+
 		public readonly int ResultSetId;
 		public readonly Dictionary<string, int> FieldMap;
 		public readonly string[] FieldNames;
 
-		object firstSetterPlan;
-		ConcurrentDictionary<Type, object> extraSetterPlans;
+		object firstPlan;
+		ConcurrentDictionary<Type, object> extraPlans;
 
 		public ResultSetSchema(int resultSetId, Dictionary<string, int> fieldMap, string[] fieldNames)
 		{
@@ -26,174 +39,657 @@ namespace SecurityDriven.TinyORM
 		}//ctor
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		internal SetterPlan<T> GetSetterPlan<T>() where T : class
+		internal static ResultSetSchema GetOrCreate(SqlDataReader reader, int resultSetId = 0)
 		{
-			if (Volatile.Read(ref this.firstSetterPlan) is SetterPlan<T> plan)
+			int fieldCount = reader.FieldCount;
+			if (fieldCount == 0)
+			{
+				return resultSetId == 0
+					? s_emptySchema0
+					: new ResultSetSchema(resultSetId, new Dictionary<string, int>(0, StringComparer.Ordinal), Array.Empty<string>());
+			}
+
+			uint hash = (uint)(resultSetId * 397) ^ (uint)fieldCount;
+			for (int i = 0; i < fieldCount; ++i)
+			{
+				hash = BitOperations.RotateLeft(hash, 5) ^ (uint)reader.GetName(i).GetHashCode(StringComparison.Ordinal);
+			}//for
+
+			int slot = (int)(hash & (SCHEMA_CACHE_SIZE - 1));
+			var cached = Volatile.Read(ref s_schemaCache[slot]);
+			if (cached != null && cached.ResultSetId == resultSetId && cached.FieldNames.Length == fieldCount)
+			{
+				var cachedNames = cached.FieldNames;
+				bool allMatch = true;
+				for (int i = 0; i < fieldCount; ++i)
+				{
+					string colName = reader.GetName(i);
+					if (!object.ReferenceEquals(cachedNames[i], colName) && !string.Equals(cachedNames[i], colName, StringComparison.Ordinal))
+					{
+						allMatch = false;
+						break;
+					}
+				}//for
+
+				if (allMatch) return cached;
+			}
+
+			return CreateAndCache(reader, resultSetId, fieldCount, slot);
+		}// GetOrCreate()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static ResultSetSchema CreateAndCache(SqlDataReader reader, int resultSetId, int fieldCount, int slot)
+		{
+			var fieldMap = new Dictionary<string, int>(fieldCount, StringComparer.Ordinal);
+			var fieldNames = new string[fieldCount];
+
+			for (int i = 0; i < fieldNames.Length; ++i)
+			{
+				string fieldName = reader.GetName(i);
+				fieldMap.TryAdd(fieldName, i);
+				fieldNames[i] = fieldName;
+			}//for
+
+			var created = new ResultSetSchema(resultSetId, fieldMap, fieldNames);
+			Volatile.Write(ref s_schemaCache[slot], created);
+			return created;
+		}// CreateAndCache()
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		internal RowValuesPlan<T> GetRowValuesPlan<T>() where T : class
+		{
+			if (Volatile.Read(ref this.firstPlan) is RowValuesPlan<T> plan)
 			{
 				return plan;
 			}
 
-			return GetSetterPlanSlow<T>();
-		}// GetSetterPlan<T>()
+			return GetRowValuesPlanSlow<T>();
+		}// GetRowValuesPlan<T>()
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
-		SetterPlan<T> GetSetterPlanSlow<T>() where T : class
+		RowValuesPlan<T> GetRowValuesPlanSlow<T>() where T : class
 		{
-			var first = Volatile.Read(ref this.firstSetterPlan);
+			var first = Volatile.Read(ref this.firstPlan);
 			if (first == null)
 			{
-				var created = BuildSetterPlan<T>();
-				var existing = Interlocked.CompareExchange(ref this.firstSetterPlan, created, null);
+				var created = RowValuesMaterializer.GetPlan<T>(this.FieldNames, this.FieldMap.Count != this.FieldNames.Length);
+				var existing = Interlocked.CompareExchange(ref this.firstPlan, created, null);
 				if (existing == null) return created;
-				if (existing is SetterPlan<T> existingTyped) return existingTyped;
+				if (existing is RowValuesPlan<T> existingTyped) return existingTyped;
 
 				var dict = GetOrCreateExtraPlans();
-				return (SetterPlan<T>)dict.GetOrAdd(typeof(T), created);
+				return (RowValuesPlan<T>)dict.GetOrAdd(typeof(T), created);
 			}
 
-			var extraPlans = GetOrCreateExtraPlans();
-			if (extraPlans.TryGetValue(typeof(T), out var cached))
+			var extra = GetOrCreateExtraPlans();
+			if (extra.TryGetValue(typeof(T), out var cached))
 			{
-				return (SetterPlan<T>)cached;
+				return (RowValuesPlan<T>)cached;
 			}
 
-			var plan = BuildSetterPlan<T>();
-			return (SetterPlan<T>)extraPlans.GetOrAdd(typeof(T), plan);
-		}// GetSetterPlanSlow<T>()
+			var plan = RowValuesMaterializer.GetPlan<T>(this.FieldNames, this.FieldMap.Count != this.FieldNames.Length);
+			return (RowValuesPlan<T>)extra.GetOrAdd(typeof(T), plan);
+		}// GetRowValuesPlanSlow<T>()
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		ConcurrentDictionary<Type, object> GetOrCreateExtraPlans()
 		{
-			var extraPlans = Volatile.Read(ref this.extraSetterPlans);
-			if (extraPlans != null) return extraPlans;
+			var extra = Volatile.Read(ref this.extraPlans);
+			if (extra != null) return extra;
 
-			var created = new ConcurrentDictionary<Type, object>();
-			return Interlocked.CompareExchange(ref this.extraSetterPlans, created, null) ?? created;
+			var created = new ConcurrentDictionary<Type, object>(Util.FastTypeComparer.Instance);
+			return Interlocked.CompareExchange(ref this.extraPlans, created, null) ?? created;
 		}// GetOrCreateExtraPlans()
-
-		SetterPlan<T> BuildSetterPlan<T>() where T : class
-		{
-			var setters = ReflectionHelper_Setter<T>.Setters;
-			var fieldNames = this.FieldNames;
-			int fieldCount = fieldNames.Length;
-
-			if (fieldCount == 0 || setters.Count == 0)
-			{
-				return new SetterPlan<T>(
-					slots: Util.ZeroLengthArray<SetterSlot<T>>.Value,
-					allPropertiesMatched: setters.Count == 0
-				);
-			}
-
-			var slots = new SetterSlot<T>[fieldCount];
-			int slotCount = 0;
-
-			for (int i = 0; i < fieldCount; ++i)
-			{
-				if (setters.TryGetValue(fieldNames[i], out var setter))
-				{
-					slots[slotCount++] = new SetterSlot<T>(i, setter);
-				}
-			}//for
-
-			if (slotCount == 0)
-			{
-				slots = Util.ZeroLengthArray<SetterSlot<T>>.Value;
-			}
-			else if (slotCount < fieldCount)
-			{
-				Array.Resize(ref slots, slotCount);
-			}
-
-			bool allPropertiesMatched = (this.FieldMap.Count == fieldCount) && (slotCount == setters.Count);
-			return new SetterPlan<T>(slots, allPropertiesMatched);
-		}// BuildSetterPlan<T>()
-	}//class ResultSetSchema
+	}// class ResultSetSchema
 	#endregion
 
-	#region SetterSlot<T> & SetterPlan<T>
-	internal readonly struct SetterSlot<T> where T : class
+	#region RowValuesPlan<T> & RowValuesMaterializer
+	internal sealed class RowValuesPlan<T> where T : class
 	{
-		public readonly int ColumnIndex;
-		public readonly Action<T, object> Setter;
-
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public SetterSlot(int columnIndex, Action<T, object> setter)
-		{
-			this.ColumnIndex = columnIndex;
-			this.Setter = setter;
-		}//ctor
-	}//struct SetterSlot<T>
-
-	internal sealed class SetterPlan<T> where T : class
-	{
-		public readonly SetterSlot<T>[] Slots;
+		public readonly string[] FieldNames;
+		public readonly Func<object[], T> CreateAndPopulate;
 		public readonly bool AllPropertiesMatched;
-		CheckedSetterData<T> checkedData;
+		readonly bool hasDuplicateColumns;
 
-		public SetterPlan(SetterSlot<T>[] slots, bool allPropertiesMatched)
+		Action<object[], T> populate;
+		Func<object[], T> createAndPopulateChecked;
+		Action<object[], T> populateChecked;
+		string[] missingProperties;
+
+		public RowValuesPlan(
+			string[] fieldNames,
+			Func<object[], T> createAndPopulate,
+			Action<object[], T> populate,
+			bool allPropertiesMatched,
+			bool hasDuplicateColumns)
 		{
-			this.Slots = slots;
+			this.FieldNames = fieldNames;
+			this.CreateAndPopulate = createAndPopulate;
+			this.populate = populate;
 			this.AllPropertiesMatched = allPropertiesMatched;
+			this.hasDuplicateColumns = hasDuplicateColumns;
 		}//ctor
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		internal CheckedSetterData<T> GetCheckedData(ResultSetSchema schema)
-		{
-			var data = Volatile.Read(ref this.checkedData);
-			if (data != null) return data;
+		public Action<object[], T> GetPopulator() =>
+			Volatile.Read(ref this.populate) ?? GetOrCreatePopulator();
 
-			return BuildCheckedData(schema);
-		}// GetCheckedData()
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public Func<object[], T> GetCheckedCreateAndPopulate()
+		{
+			if (!this.hasDuplicateColumns) return this.CreateAndPopulate;
+			return Volatile.Read(ref this.createAndPopulateChecked) ?? GetOrCreateCheckedCreateAndPopulate();
+		}// GetCheckedCreateAndPopulate()
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public Action<object[], T> GetCheckedPopulator()
+		{
+			if (!this.hasDuplicateColumns) return GetPopulator();
+			return Volatile.Read(ref this.populateChecked) ?? GetOrCreateCheckedPopulator();
+		}// GetCheckedPopulator()
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public string[] GetMissingProperties(ResultSetSchema schema) =>
+			Volatile.Read(ref this.missingProperties) ?? BuildMissingProperties(schema);
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
-		CheckedSetterData<T> BuildCheckedData(ResultSetSchema schema)
+		Action<object[], T> GetOrCreatePopulator()
 		{
-			var setters = ReflectionHelper_Setter<T>.Setters;
+			var created = RowValuesMaterializer.EmitPopulator<T>(this.FieldNames, firstColumnOnly: false);
+			return Interlocked.CompareExchange(ref this.populate, created, null) ?? created;
+		}// GetOrCreatePopulator()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		Func<object[], T> GetOrCreateCheckedCreateAndPopulate()
+		{
+			var created = RowValuesMaterializer.EmitCreateAndPopulate<T>(this.FieldNames, firstColumnOnly: true);
+			return Interlocked.CompareExchange(ref this.createAndPopulateChecked, created, null) ?? created;
+		}// GetOrCreateCheckedCreateAndPopulate()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		Action<object[], T> GetOrCreateCheckedPopulator()
+		{
+			var created = RowValuesMaterializer.EmitPopulator<T>(this.FieldNames, firstColumnOnly: true);
+			return Interlocked.CompareExchange(ref this.populateChecked, created, null) ?? created;
+		}// GetOrCreateCheckedPopulator()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		string[] BuildMissingProperties(ResultSetSchema schema)
+		{
+			var props = RowValuesMaterializer.GetSettableProperties<T>();
 			var fieldMap = schema.FieldMap;
+			List<string> missing = null;
 
-			var matchedSlots = new SetterSlot<T>[setters.Count];
-			int matchedCount = 0;
-			List<string> missingList = null;
-
-			foreach (var kvp in setters)
+			foreach (var name in props.Keys)
 			{
-				if (fieldMap.TryGetValue(kvp.Key, out int columnIndex))
+				if (!fieldMap.ContainsKey(name))
 				{
-					matchedSlots[matchedCount++] = new SetterSlot<T>(columnIndex, kvp.Value);
-				}
-				else
-				{
-					if (missingList == null) missingList = new List<string>(4);
-					missingList.Add(kvp.Key);
+					missing ??= new List<string>(4);
+					missing.Add(name);
 				}
 			}//foreach
 
-			if (matchedCount == 0)
-			{
-				matchedSlots = Util.ZeroLengthArray<SetterSlot<T>>.Value;
-			}
-			else if (matchedCount < matchedSlots.Length)
-			{
-				Array.Resize(ref matchedSlots, matchedCount);
-			}
+			var result = missing != null ? missing.ToArray() : Array.Empty<string>();
+			return Interlocked.CompareExchange(ref this.missingProperties, result, null) ?? result;
+		}// BuildMissingProperties()
+	}// class RowValuesPlan<T>
 
-			var missingProperties = missingList != null ? missingList.ToArray() : Util.ZeroLengthArray<string>.Value;
-			var created = new CheckedSetterData<T>(matchedSlots, missingProperties);
-			return Interlocked.CompareExchange(ref this.checkedData, created, null) ?? created;
-		}// BuildCheckedData()
-	}//class SetterPlan<T>
-
-	internal sealed class CheckedSetterData<T> where T : class
+	internal static class RowValuesMaterializer
 	{
-		public readonly SetterSlot<T>[] Slots;
-		public readonly string[] MissingProperties;
+		const int MAX_LINEAR_ENTRIES = 8;
+		const int MAX_OVERFLOW_ENTRIES = 256;
 
-		public CheckedSetterData(SetterSlot<T>[] slots, string[] missingProperties)
+		static readonly Type s_objectArrayType = typeof(object[]);
+		static readonly Type s_charType = typeof(char);
+		static readonly Type s_dateOnlyType = typeof(DateOnly);
+		static readonly Type s_timeOnlyType = typeof(TimeOnly);
+		static readonly Type s_sqlJsonType = typeof(SqlJson);
+		static readonly Type s_jsonDocumentType = typeof(JsonDocument);
+		static readonly Type s_sqlXmlType = typeof(SqlXml);
+		static readonly Type s_sqlBytesType = typeof(SqlBytes);
+		static readonly Type s_sqlCharsType = typeof(SqlChars);
+
+		static readonly MethodInfo s_convertToDateOnly = typeof(RowValuesMaterializer).GetMethod(nameof(ConvertToDateOnly), BindingFlags.Static | BindingFlags.NonPublic);
+		static readonly MethodInfo s_convertToTimeOnly = typeof(RowValuesMaterializer).GetMethod(nameof(ConvertToTimeOnly), BindingFlags.Static | BindingFlags.NonPublic);
+		static readonly MethodInfo s_convertToChar = typeof(RowValuesMaterializer).GetMethod(nameof(ConvertToChar), BindingFlags.Static | BindingFlags.NonPublic);
+		static readonly MethodInfo s_convertToSqlJson = typeof(RowValuesMaterializer).GetMethod(nameof(ConvertToSqlJson), BindingFlags.Static | BindingFlags.NonPublic);
+		static readonly MethodInfo s_convertToJsonDocument = typeof(RowValuesMaterializer).GetMethod(nameof(ConvertToJsonDocument), BindingFlags.Static | BindingFlags.NonPublic);
+		static readonly MethodInfo s_convertToSqlXml = typeof(RowValuesMaterializer).GetMethod(nameof(ConvertToSqlXml), BindingFlags.Static | BindingFlags.NonPublic);
+		static readonly MethodInfo s_convertToSqlBytes = typeof(RowValuesMaterializer).GetMethod(nameof(ConvertToSqlBytes), BindingFlags.Static | BindingFlags.NonPublic);
+		static readonly MethodInfo s_convertToSqlChars = typeof(RowValuesMaterializer).GetMethod(nameof(ConvertToSqlChars), BindingFlags.Static | BindingFlags.NonPublic);
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static DateOnly ConvertToDateOnly(object value) =>
+			value is DateOnly d ? d : DateOnly.FromDateTime((DateTime)value);
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static TimeOnly ConvertToTimeOnly(object value) =>
+			value is TimeOnly t ? t : TimeOnly.FromTimeSpan((TimeSpan)value);
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static char ConvertToChar(object value) =>
+			value is char c ? c : (value is string s ? (s.Length > 0 ? s[0] : '\0') : (char)value);
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static SqlJson ConvertToSqlJson(object value) =>
+			value is SqlJson sj ? sj : (value is string s ? new SqlJson(s) : (SqlJson)value);
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static JsonDocument ConvertToJsonDocument(object value) =>
+			value is JsonDocument jd ? jd : (value is string s ? JsonDocument.Parse(s) : (JsonDocument)value);
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static SqlXml ConvertToSqlXml(object value) =>
+			value is SqlXml sx ? sx : (value is string s ? new SqlXml(XmlReader.Create(new StringReader(s))) : (SqlXml)value);
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static SqlBytes ConvertToSqlBytes(object value) =>
+			value is SqlBytes sb ? sb : (value is byte[] b ? new SqlBytes(b) : (SqlBytes)value);
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static SqlChars ConvertToSqlChars(object value) =>
+			value is SqlChars sc ? sc : (value is string s ? new SqlChars(s.ToCharArray()) : (value is char[] c ? new SqlChars(c) : (SqlChars)value));
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public static Dictionary<string, PropertyInfo> GetSettableProperties<T>() where T : class =>
+			TypeCache<T>.SettableProperties;
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public static RowValuesPlan<T> GetPlan<T>(string[] fieldNames, bool hasDuplicateColumns) where T : class =>
+			TypeCache<T>.GetPlan(fieldNames, hasDuplicateColumns);
+
+		#region Per-Type Cache
+		static class TypeCache<T> where T : class
 		{
-			this.Slots = slots;
-			this.MissingProperties = missingProperties;
-		}//ctor
-	}//class CheckedSetterData<T>
+			static readonly Lock s_syncLock = new();
+			public static readonly Dictionary<string, PropertyInfo> SettableProperties = BuildSettableProperties();
+			public static readonly ConstructorInfo DefaultCtor =
+				typeof(T).GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+
+			static RowValuesPlan<T>[] s_linearEntries = Array.Empty<RowValuesPlan<T>>();
+			static ConcurrentDictionary<FieldNamesKey, RowValuesPlan<T>> s_overflow;
+
+			static Dictionary<string, PropertyInfo> BuildSettableProperties()
+			{
+				var props = ReflectionHelper_Shared.GetDistinctProperties(typeof(T), forSetter: true);
+				var map = new Dictionary<string, PropertyInfo>(props.Length, StringComparer.Ordinal);
+				for (int i = 0; i < props.Length; ++i)
+				{
+					map.Add(props[i].Name, props[i]);
+				}//for
+				return map;
+			}// BuildSettableProperties()
+
+			[MethodImpl(MethodImplOptions.AggressiveInlining)]
+			public static RowValuesPlan<T> GetPlan(string[] fieldNames, bool hasDuplicateColumns)
+			{
+				var entries = Volatile.Read(ref s_linearEntries);
+				for (int i = 0; i < entries.Length; ++i)
+				{
+					var entry = entries[i];
+					if (FieldNamesKey.Equals(entry.FieldNames, fieldNames))
+					{
+						return entry;
+					}
+				}//for
+
+				return GetOrAddSlow(fieldNames, hasDuplicateColumns);
+			}// GetPlan()
+
+			[MethodImpl(MethodImplOptions.NoInlining)]
+			static RowValuesPlan<T> GetOrAddSlow(string[] fieldNames, bool hasDuplicateColumns)
+			{
+				var key = new FieldNamesKey(fieldNames);
+				var overflow = Volatile.Read(ref s_overflow);
+				if (overflow != null && overflow.TryGetValue(key, out var existingOverflow))
+				{
+					return existingOverflow;
+				}
+
+				lock (s_syncLock)
+				{
+					var entries = s_linearEntries;
+					for (int i = 0; i < entries.Length; ++i)
+					{
+						var entry = entries[i];
+						if (FieldNamesKey.Equals(entry.FieldNames, fieldNames))
+						{
+							return entry;
+						}
+					}//for
+
+					overflow = s_overflow;
+					if (overflow != null && overflow.TryGetValue(key, out existingOverflow))
+					{
+						return existingOverflow;
+					}
+
+					int matchedDistinct = CountMatchedDistinctProperties(fieldNames, hasDuplicateColumns);
+					bool allPropertiesMatched = !hasDuplicateColumns && (matchedDistinct == SettableProperties.Count);
+
+					Func<object[], T> createAndPopulate = null;
+					Action<object[], T> populate = null;
+
+					if (DefaultCtor != null)
+					{
+						createAndPopulate = EmitCreateAndPopulate<T>(fieldNames, firstColumnOnly: false);
+					}
+					else
+					{
+						populate = EmitPopulator<T>(fieldNames, firstColumnOnly: false);
+					}
+
+					var created = new RowValuesPlan<T>(fieldNames, createAndPopulate, populate, allPropertiesMatched, hasDuplicateColumns);
+
+					if (entries.Length < MAX_LINEAR_ENTRIES)
+					{
+						var nextEntries = new RowValuesPlan<T>[entries.Length + 1];
+						if (entries.Length > 0) Array.Copy(entries, nextEntries, entries.Length);
+						nextEntries[entries.Length] = created;
+						Volatile.Write(ref s_linearEntries, nextEntries);
+					}
+					else
+					{
+						if (overflow == null || overflow.Count >= MAX_OVERFLOW_ENTRIES)
+						{
+							overflow = new ConcurrentDictionary<FieldNamesKey, RowValuesPlan<T>>();
+							Volatile.Write(ref s_overflow, overflow);
+						}
+						overflow.TryAdd(key, created);
+					}
+
+					return created;
+				}//lock
+			}// GetOrAddSlow()
+
+			static int CountMatchedDistinctProperties(string[] fieldNames, bool hasDuplicateColumns)
+			{
+				if (fieldNames.Length == 0 || SettableProperties.Count == 0) return 0;
+
+				if (!hasDuplicateColumns)
+				{
+					int matched = 0;
+					for (int i = 0; i < fieldNames.Length; ++i)
+					{
+						if (SettableProperties.ContainsKey(fieldNames[i])) ++matched;
+					}//for
+					return matched;
+				}
+
+				var seen = new HashSet<string>(fieldNames.Length, StringComparer.Ordinal);
+				int distinctMatched = 0;
+				for (int i = 0; i < fieldNames.Length; ++i)
+				{
+					string name = fieldNames[i];
+					if (seen.Add(name) && SettableProperties.ContainsKey(name))
+					{
+						++distinctMatched;
+					}
+				}//for
+				return distinctMatched;
+			}// CountMatchedDistinctProperties()
+		}// class TypeCache<T>
+
+		readonly struct FieldNamesKey : IEquatable<FieldNamesKey>
+		{
+			readonly string[] fieldNames;
+			readonly int hashCode;
+
+			public FieldNamesKey(string[] fieldNames)
+			{
+				this.fieldNames = fieldNames;
+				HashCode hc = default;
+				hc.Add(fieldNames.Length);
+				for (int i = 0; i < fieldNames.Length; ++i)
+				{
+					hc.Add(fieldNames[i], StringComparer.Ordinal);
+				}//for
+				this.hashCode = hc.ToHashCode();
+			}//ctor
+
+			[MethodImpl(MethodImplOptions.AggressiveInlining)]
+			public static bool Equals(string[] a, string[] b)
+			{
+				if (object.ReferenceEquals(a, b)) return true;
+				if (a.Length != b.Length) return false;
+
+				for (int i = 0; i < a.Length; ++i)
+				{
+					if (!object.ReferenceEquals(a[i], b[i]) && !string.Equals(a[i], b[i], StringComparison.Ordinal))
+					{
+						return false;
+					}
+				}//for
+				return true;
+			}// Equals()
+
+			[MethodImpl(MethodImplOptions.AggressiveInlining)]
+			public bool Equals(FieldNamesKey other) => this.hashCode == other.hashCode && Equals(this.fieldNames, other.fieldNames);
+
+			public override bool Equals(object obj) => obj is FieldNamesKey other && Equals(other);
+			public override int GetHashCode() => this.hashCode;
+		}// struct FieldNamesKey
+		#endregion
+
+		#region IL Emission
+		public static Func<object[], T> EmitCreateAndPopulate<T>(string[] fieldNames, bool firstColumnOnly) where T : class
+		{
+			var targetType = typeof(T);
+			var ctor = TypeCache<T>.DefaultCtor
+				?? throw new MissingMethodException(targetType.FullName, ".ctor");
+
+			var dm = new DynamicMethod(
+				name: "TinyORM_RowCreate_" + targetType.Name,
+				returnType: targetType,
+				parameterTypes: [s_objectArrayType],
+				m: typeof(RowValuesMaterializer).Module,
+				skipVisibility: true);
+
+			var il = dm.GetILGenerator();
+			var entityLocal = il.DeclareLocal(targetType);
+
+			il.Emit(OpCodes.Newobj, ctor);
+			il.Emit(OpCodes.Stloc, entityLocal);
+
+			EmitAssignments<T>(il, entityLocal, fieldNames, firstColumnOnly);
+
+			il.Emit(OpCodes.Ldloc, entityLocal);
+			il.Emit(OpCodes.Ret);
+
+			return dm.CreateDelegate<Func<object[], T>>();
+		}// EmitCreateAndPopulate<T>()
+
+		public static Action<object[], T> EmitPopulator<T>(string[] fieldNames, bool firstColumnOnly) where T : class
+		{
+			var targetType = typeof(T);
+			var dm = new DynamicMethod(
+				name: "TinyORM_RowPopulate_" + targetType.Name,
+				returnType: typeof(void),
+				parameterTypes: [s_objectArrayType, targetType],
+				m: typeof(RowValuesMaterializer).Module,
+				skipVisibility: true);
+
+			var il = dm.GetILGenerator();
+			EmitAssignments<T>(il, entityLocal: null, fieldNames, firstColumnOnly);
+			il.Emit(OpCodes.Ret);
+
+			return dm.CreateDelegate<Action<object[], T>>();
+		}// EmitPopulator<T>()
+
+		static void EmitAssignments<T>(ILGenerator il, LocalBuilder entityLocal, string[] fieldNames, bool firstColumnOnly) where T : class
+		{
+			var propMap = TypeCache<T>.SettableProperties;
+			if (fieldNames.Length == 0 || propMap.Count == 0) return;
+
+			int maxOrdinal = -1;
+			int matchedCount = 0;
+			for (int ordinal = 0; ordinal < fieldNames.Length; ++ordinal)
+			{
+				if (propMap.ContainsKey(fieldNames[ordinal]))
+				{
+					maxOrdinal = ordinal;
+					++matchedCount;
+				}
+			}//for
+			if (matchedCount == 0) return;
+
+			// Proves rowValues != null and rowValues.Length > maxOrdinal once so RyuJIT eliminates N-1 bounds checks
+			if (matchedCount > 1)
+			{
+				il.Emit(OpCodes.Ldarg_0);
+				ILGen.EmitLdcI4(il, maxOrdinal);
+				il.Emit(OpCodes.Ldelem_Ref);
+				il.Emit(OpCodes.Pop);
+			}
+
+			var dbNullLocal = il.DeclareLocal(ILGen.ObjectType);
+			il.Emit(OpCodes.Ldsfld, ILGen.DbNullValueField);
+			il.Emit(OpCodes.Stloc, dbNullLocal);
+
+			LocalBuilder objLocal = null;
+			Dictionary<Type, LocalBuilder> defaultLocals = null;
+			HashSet<string> seen = firstColumnOnly ? new HashSet<string>(fieldNames.Length, StringComparer.Ordinal) : null;
+
+			for (int ordinal = 0; ordinal <= maxOrdinal; ++ordinal)
+			{
+				string colName = fieldNames[ordinal];
+				if (seen != null && !seen.Add(colName)) continue;
+				if (!propMap.TryGetValue(colName, out var prop)) continue;
+
+				var setMethod = prop.GetSetMethod(nonPublic: true);
+				if (setMethod == null) continue;
+
+				EmitAssignColumn(il, entityLocal, dbNullLocal, ref objLocal, ordinal, prop.PropertyType, setMethod, ref defaultLocals);
+			}//for
+		}// EmitAssignments<T>()
+
+		static void EmitAssignColumn(
+			ILGenerator il,
+			LocalBuilder entityLocal,
+			LocalBuilder dbNullLocal,
+			ref LocalBuilder objLocal,
+			int ordinal,
+			Type propType,
+			MethodInfo setMethod,
+			ref Dictionary<Type, LocalBuilder> defaultLocals)
+		{
+			// Push target entity
+			if (entityLocal != null)
+				il.Emit(OpCodes.Ldloc, entityLocal);
+			else
+				il.Emit(OpCodes.Ldarg_1);
+
+			var setLabel = il.DefineLabel();
+
+			if (propType == ILGen.ObjectType)
+			{
+				il.Emit(OpCodes.Ldarg_0);
+				ILGen.EmitLdcI4(il, ordinal);
+				il.Emit(OpCodes.Ldelem_Ref);
+				il.Emit(OpCodes.Dup);
+				il.Emit(OpCodes.Ldloc, dbNullLocal);
+				il.Emit(OpCodes.Bne_Un_S, setLabel);
+				il.Emit(OpCodes.Pop);
+				il.Emit(OpCodes.Ldnull);
+
+				il.MarkLabel(setLabel);
+				ILGen.EmitInstanceCall(il, setMethod, targetKnownNonNull: entityLocal != null);
+				return;
+			}
+
+			var isNullLabel = il.DefineLabel();
+
+			if (!propType.IsValueType)
+			{
+				// Castclass and ConvertTo* reference helpers preserve null natively; only DBNull.Value needs conversion
+				il.Emit(OpCodes.Ldarg_0);
+				ILGen.EmitLdcI4(il, ordinal);
+				il.Emit(OpCodes.Ldelem_Ref);
+				il.Emit(OpCodes.Dup);
+				il.Emit(OpCodes.Ldloc, dbNullLocal);
+				il.Emit(OpCodes.Beq_S, isNullLabel);
+
+				EmitConvertNonNullObject(il, propType);
+				il.Emit(OpCodes.Br_S, setLabel);
+
+				il.MarkLabel(isNullLabel);
+				il.Emit(OpCodes.Pop);
+				il.Emit(OpCodes.Ldnull);
+
+				il.MarkLabel(setLabel);
+				ILGen.EmitInstanceCall(il, setMethod, targetKnownNonNull: entityLocal != null);
+				return;
+			}
+
+			objLocal ??= il.DeclareLocal(ILGen.ObjectType);
+
+			// object val = rowValues[ordinal];
+			il.Emit(OpCodes.Ldarg_0);
+			ILGen.EmitLdcI4(il, ordinal);
+			il.Emit(OpCodes.Ldelem_Ref);
+			il.Emit(OpCodes.Stloc, objLocal);
+
+			// if (val == null || ReferenceEquals(val, DBNull.Value)) goto isNullLabel
+			il.Emit(OpCodes.Ldloc, objLocal);
+			il.Emit(OpCodes.Brfalse_S, isNullLabel);
+
+			il.Emit(OpCodes.Ldloc, objLocal);
+			il.Emit(OpCodes.Ldloc, dbNullLocal);
+			il.Emit(OpCodes.Beq_S, isNullLabel);
+
+			// Non-null conversion
+			il.Emit(OpCodes.Ldloc, objLocal);
+			EmitConvertNonNullObject(il, propType);
+			il.Emit(OpCodes.Br_S, setLabel);
+
+			// Null / DBNull default
+			il.MarkLabel(isNullLabel);
+			ILGen.EmitLoadDefault(il, propType, ref defaultLocals);
+
+			il.MarkLabel(setLabel);
+			ILGen.EmitInstanceCall(il, setMethod, targetKnownNonNull: entityLocal != null);
+		}// EmitAssignColumn()
+
+		static void EmitConvertNonNullObject(ILGenerator il, Type propType)
+		{
+			if (!propType.IsValueType)
+			{
+				if (propType == s_sqlJsonType)
+					il.Emit(OpCodes.Call, s_convertToSqlJson);
+				else if (propType == s_jsonDocumentType)
+					il.Emit(OpCodes.Call, s_convertToJsonDocument);
+				else if (propType == s_sqlXmlType)
+					il.Emit(OpCodes.Call, s_convertToSqlXml);
+				else if (propType == s_sqlBytesType)
+					il.Emit(OpCodes.Call, s_convertToSqlBytes);
+				else if (propType == s_sqlCharsType)
+					il.Emit(OpCodes.Call, s_convertToSqlChars);
+				else
+					il.Emit(OpCodes.Castclass, propType);
+				return;
+			}
+
+			var nullableUnderlying = Nullable.GetUnderlyingType(propType);
+			var coreType = nullableUnderlying ?? propType;
+
+			if (coreType == s_dateOnlyType)
+				il.Emit(OpCodes.Call, s_convertToDateOnly);
+			else if (coreType == s_timeOnlyType)
+				il.Emit(OpCodes.Call, s_convertToTimeOnly);
+			else if (coreType == s_charType)
+				il.Emit(OpCodes.Call, s_convertToChar);
+			else if (coreType.IsEnum)
+				il.Emit(OpCodes.Unbox_Any, Enum.GetUnderlyingType(coreType));
+			else
+				il.Emit(OpCodes.Unbox_Any, coreType);
+
+			if (nullableUnderlying != null)
+			{
+				var nullableCtor = propType.GetConstructor([nullableUnderlying]);
+				il.Emit(OpCodes.Newobj, nullableCtor);
+			}
+		}// EmitConvertNonNullObject()
+		#endregion
+	}// class RowValuesMaterializer
 	#endregion
 }//ns

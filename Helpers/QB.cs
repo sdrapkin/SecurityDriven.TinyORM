@@ -1,7 +1,7 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Linq.Expressions;
-using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Text;
 
@@ -24,8 +24,8 @@ namespace SecurityDriven.TinyORM.Helpers
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public static string AsSqlName(this string str)
 		{
-			if (str == null) ThrowArgumentNullException(nameof(str));
-			return str.IndexOf(']') < 0
+			ArgumentNullException.ThrowIfNull(str);
+			return !str.Contains(']')
 				? string.Concat("[", str, "]")
 				: string.Concat("[", str.Replace("]", "]]"), "]");
 		}// AsSqlName()
@@ -33,7 +33,7 @@ namespace SecurityDriven.TinyORM.Helpers
 		#region Insert<T>()
 		public static QueryInfo Insert<T>(T obj, Predicate<string> excludedProperties = null, string tableName = null) where T : class
 		{
-			if (obj == null) ThrowArgumentNullException(nameof(obj));
+			ArgumentNullException.ThrowIfNull(obj);
 
 			int propCount = QBPlan<T>.PropertyCount;
 			if (propCount == 0) ThrowNoPropertiesException(typeof(T));
@@ -127,7 +127,7 @@ namespace SecurityDriven.TinyORM.Helpers
 				return UpdateFromDictionary<T, TParamType>(whereSql, whereParam, includedProperties, tableName ?? TypeSqlName<T>.Value, dict);
 			}
 
-			if (obj == null) ThrowArgumentNullException(nameof(obj));
+			ArgumentNullException.ThrowIfNull(obj);
 
 			int propCount = QBPlan<T>.PropertyCount;
 			if (propCount == 0) ThrowNoIncludedPropertiesException(nameof(includedProperties));
@@ -288,83 +288,6 @@ namespace SecurityDriven.TinyORM.Helpers
 		}// UpdateFromDictionary<T, TParamType>()
 		#endregion
 
-		#region UpdateRaw<T>()
-		internal static QueryInfo UpdateRaw<T>(
-			T obj,
-			Predicate<string> includedProperties = null,
-			string tableName = null,
-			Dictionary<string, (object, Type)> dict = null
-		) where T : class
-		{
-			if (dict != null)
-			{
-				string effectiveTableName = tableName ?? TypeSqlName<T>.Value;
-				int dictCount = dict.Count;
-				var dictNew = new Dictionary<string, (object, Type)>(dictCount, StringComparer.Ordinal);
-				var sb = StringBuilderCache.Acquire(AVERAGE_PROPERTY_LENGTH * dictCount * 2 + effectiveTableName.Length + 12)
-					.Append("UPDATE ").Append(effectiveTableName).Append(" SET ");
-
-				int i = 0;
-				foreach (var kvp in dict)
-				{
-					string currentKey = kvp.Key;
-					if (includedProperties != null && !includedProperties(currentKey)) continue;
-
-					if (i++ != 0) sb.Append(',');
-					string paramName = PARAM_KEY_PREFIX + currentKey;
-					sb.Append('[').Append(currentKey).Append("]=").Append(paramName);
-					dictNew.Add(paramName, kvp.Value);
-				}//foreach
-
-				if (i == 0)
-				{
-					StringBuilderCache.Release(sb);
-					ThrowNoIncludedPropertiesException(nameof(includedProperties));
-				}
-
-				return QueryInfo.Create(sql: StringBuilderCache.GetStringAndRelease(sb), parameterMap: dictNew);
-			}
-
-			if (obj == null) ThrowArgumentNullException(nameof(obj));
-			if (QBPlan<T>.PropertyCount == 0) ThrowNoIncludedPropertiesException(nameof(includedProperties));
-
-			if (includedProperties == null)
-			{
-				string sql = (tableName == null)
-					? QBPlan<T>.DefaultUpdateRawSql
-					: string.Concat("UPDATE ", tableName, QBPlan<T>.UpdateAllSetSuffixSql);
-
-				return QueryInfo.Create(sql: sql, parameterMap: QBPlan<T>.BuildAllParams(obj, 0));
-			}
-
-			var props = QBPropertyPlan<T>.Properties;
-			int propCount = props.Length;
-			string targetTable = tableName ?? TypeSqlName<T>.Value;
-			var paramDict = new Dictionary<string, (object, Type)>(propCount, StringComparer.Ordinal);
-			var sbFiltered = StringBuilderCache.Acquire(AVERAGE_PROPERTY_LENGTH * propCount * 2 + targetTable.Length + 12)
-				.Append("UPDATE ").Append(targetTable).Append(" SET ");
-
-			int includedCount = 0;
-			for (int i = 0; i < propCount; ++i)
-			{
-				ref readonly var prop = ref props[i];
-				if (!includedProperties(prop.Name)) continue;
-
-				if (includedCount++ != 0) sbFiltered.Append(',');
-				sbFiltered.Append(prop.SetAssignment);
-				paramDict.Add(prop.ParamName, (prop.Getter(obj), prop.PropertyType));
-			}//for
-
-			if (includedCount == 0)
-			{
-				StringBuilderCache.Release(sbFiltered);
-				ThrowNoIncludedPropertiesException(nameof(includedProperties));
-			}
-
-			return QueryInfo.Create(sql: StringBuilderCache.GetStringAndRelease(sbFiltered), parameterMap: paramDict);
-		}// UpdateRaw<T>()
-		#endregion
-
 		#region Delete<TParamType>()
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public static QueryInfo Delete(string tableName = null, string whereSql = null)
@@ -403,7 +326,7 @@ namespace SecurityDriven.TinyORM.Helpers
 			string mergeOnSql = null
 		) where T : class
 		{
-			if (obj == null) ThrowArgumentNullException(nameof(obj));
+			ArgumentNullException.ThrowIfNull(obj);
 
 			int propCount = QBPlan<T>.PropertyCount;
 			if (propCount == 0) ThrowNoPropertiesException(typeof(T));
@@ -449,6 +372,7 @@ namespace SecurityDriven.TinyORM.Helpers
 			ulong updateMask = 0;
 			bool[] insertFlags = (excludedInsertProperties != null && propCount > 64) ? new bool[propCount] : null;
 			bool[] updateFlags = (includedUpdateProperties != null && propCount > 64) ? new bool[propCount] : null;
+			int insertColumnCount = 0;
 			int updateColumnCount = 0;
 
 			if (excludedInsertProperties != null && includedUpdateProperties != null)
@@ -460,6 +384,7 @@ namespace SecurityDriven.TinyORM.Helpers
 					{
 						if (insertFlags == null) insertMask |= (1UL << i);
 						else insertFlags[i] = true;
+						++insertColumnCount;
 					}
 					if (includedUpdateProperties(name))
 					{
@@ -478,6 +403,7 @@ namespace SecurityDriven.TinyORM.Helpers
 					{
 						if (insertFlags == null) insertMask |= (1UL << i);
 						else insertFlags[i] = true;
+						++insertColumnCount;
 					}
 				}//for
 			}
@@ -492,6 +418,11 @@ namespace SecurityDriven.TinyORM.Helpers
 						++updateColumnCount;
 					}
 				}//for
+			}
+
+			if (excludedInsertProperties != null && insertColumnCount == 0)
+			{
+				ThrowAllPropertiesExcludedException(nameof(excludedInsertProperties));
 			}
 
 			int estimatedLength = QBPlan<T>.UpsertPrefixSql.Length + tableName.Length + mergeOnSql.Length + AVERAGE_PROPERTY_LENGTH * propCount * 4 + 128;
@@ -565,12 +496,20 @@ namespace SecurityDriven.TinyORM.Helpers
 		#endregion
 
 		#region WhereParam helpers
+		static readonly ConcurrentDictionary<Type, PropertyGetter<object>[]> s_runtimeParamGetters = new(Util.FastTypeComparer.Instance);
+		static readonly Func<Type, PropertyGetter<object>[]> s_createRuntimeParamGetters =
+		   static t => ReflectionHelper_Shared.GetPropertyGetterArray<object>(t, ReflectionHelper_Shared.PARAM_PREFIX);
+
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		static int GetWhereParamCount<TParamType>(TParamType whereParam) where TParamType : class
 		{
 			if (whereParam == null) return 0;
 			if (whereParam is Dictionary<string, (object, Type)> dict) return dict.Count;
-			return ParamGetterPlan<TParamType>.Getters.Length;
+			if (typeof(TParamType).IsSealed || (typeof(TParamType) != ILGen.ObjectType && object.ReferenceEquals(whereParam.GetType(), typeof(TParamType))))
+			{
+				return ParamGetterPlan<TParamType>.Getters.Length;
+			}
+			return s_runtimeParamGetters.GetOrAdd(whereParam.GetType(), s_createRuntimeParamGetters).Length;
 		}// GetWhereParamCount<TParamType>()
 
 		static void AddWhereParameters<TParamType>(Dictionary<string, (object, Type)> target, TParamType whereParam) where TParamType : class
@@ -584,10 +523,21 @@ namespace SecurityDriven.TinyORM.Helpers
 				return;
 			}
 
-			var getters = ParamGetterPlan<TParamType>.Getters;
-			for (int i = 0; i < getters.Length; ++i)
+			if (typeof(TParamType).IsSealed || (typeof(TParamType) != ILGen.ObjectType && object.ReferenceEquals(whereParam.GetType(), typeof(TParamType))))
 			{
-				ref readonly var g = ref getters[i];
+				var getters = ParamGetterPlan<TParamType>.Getters;
+				for (int i = 0; i < getters.Length; ++i)
+				{
+					ref readonly var g = ref getters[i];
+					target.Add(g.Name, (g.Getter(whereParam), g.PropertyType));
+				}//for
+				return;
+			}
+
+			var runtimeGetters = s_runtimeParamGetters.GetOrAdd(whereParam.GetType(), s_createRuntimeParamGetters);
+			for (int i = 0; i < runtimeGetters.Length; ++i)
+			{
+				ref readonly var g = ref runtimeGetters[i];
 				target.Add(g.Name, (g.Getter(whereParam), g.PropertyType));
 			}//for
 		}// AddWhereParameters<TParamType>()
@@ -654,7 +604,7 @@ namespace SecurityDriven.TinyORM.Helpers
 			{
 				var rawGetters = ReflectionHelper_Shared.GetPropertyGetterArray<T>(typeof(T));
 				int count = rawGetters.Length;
-				if (count == 0) return Util.ZeroLengthArray<QBProperty<T>>.Value;
+				if (count == 0) return Array.Empty<QBProperty<T>>();
 
 				var result = new QBProperty<T>[count];
 				for (int i = 0; i < count; ++i)
@@ -665,12 +615,6 @@ namespace SecurityDriven.TinyORM.Helpers
 				return result;
 			}// CreateProperties()
 		}// class QBPropertyPlan<T>
-
-		static readonly Type s_ObjectType = typeof(object);
-		static readonly Type s_ParamDictType = typeof(Dictionary<string, (object, Type)>);
-		static readonly ConstructorInfo s_ParamDictCtor = s_ParamDictType.GetConstructor(new[] { typeof(int), typeof(IEqualityComparer<string>) });
-		static readonly MethodInfo s_ParamDictAddMethod = s_ParamDictType.GetMethod(nameof(Dictionary<string, (object, Type)>.Add), new[] { typeof(string), typeof((object, Type)) });
-		static readonly ConstructorInfo s_ValueTupleCtor = typeof(ValueTuple<object, Type>).GetConstructor(new[] { s_ObjectType, typeof(Type) });
 
 		static class QBPlan<T> where T : class
 		{
@@ -714,22 +658,19 @@ namespace SecurityDriven.TinyORM.Helpers
 				var sbParams = new StringBuilder(AVERAGE_PROPERTY_LENGTH * count);
 				var sbSet = new StringBuilder(AVERAGE_PROPERTY_LENGTH * count * 2);
 
-				var pInstance = Expression.Parameter(type, "obj");
-				var pExtraCapacity = Expression.Parameter(typeof(int), "extraCapacity");
-				var vDict = Expression.Variable(s_ParamDictType, "dict");
-				var statements = new Expression[count + 2];
+				var dm = new DynamicMethod(
+					name: "TinyORM_QBParams_" + type.Name,
+					returnType: ILGen.ParamDictType,
+					parameterTypes: [type, typeof(int)],
+					m: typeof(QB).Module,
+					skipVisibility: true);
 
-				statements[0] = Expression.Assign(
-					vDict,
-					Expression.New(
-						s_ParamDictCtor,
-						Expression.Add(Expression.Constant(count), pExtraCapacity),
-						Expression.Constant(StringComparer.Ordinal)));
+				ILGen.EmitObjectToParamDictionary(dm.GetILGenerator(), type, props, PARAM_KEY_PREFIX, castArg0FromObject: false, hasExtraCapacityArg: true);
+				BuildAllParams = dm.CreateDelegate<Func<T, int, Dictionary<string, (object, Type)>>>();
 
 				for (int i = 0; i < count; ++i)
 				{
-					var p = props[i];
-					string propName = p.Name;
+					string propName = props[i].Name;
 					if (IdPropertyIndex < 0 && string.Equals(propName, "Id", StringComparison.Ordinal))
 					{
 						IdPropertyIndex = i;
@@ -747,18 +688,7 @@ namespace SecurityDriven.TinyORM.Helpers
 					sbCols.Append(bracketed);
 					sbParams.Append(paramName);
 					sbSet.Append(bracketed).Append('=').Append(paramName);
-
-					var getMethod = p.GetGetMethod(nonPublic: true);
-					Expression call = Expression.Call(pInstance, getMethod);
-					Expression boxedValue = (p.PropertyType == s_ObjectType) ? call : Expression.Convert(call, s_ObjectType);
-					Expression tupleExpr = Expression.New(s_ValueTupleCtor, boxedValue, Expression.Constant(p.PropertyType));
-
-					statements[i + 1] = Expression.Call(vDict, s_ParamDictAddMethod, Expression.Constant(paramName), tupleExpr);
 				}//for
-
-				statements[count + 1] = vDict;
-				var body = Expression.Block(new[] { vDict }, statements);
-				BuildAllParams = Expression.Lambda<Func<T, int, Dictionary<string, (object, Type)>>>(body, pInstance, pExtraCapacity).Compile();
 
 				string colsCsv = sbCols.ToString();
 				string paramsCsv = sbParams.ToString();
@@ -786,5 +716,5 @@ namespace SecurityDriven.TinyORM.Helpers
 			}//cctor
 		}// class QBPlan<T>
 		#endregion
-	}//class QB
+	}// class QB
 }//ns

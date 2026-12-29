@@ -1,5 +1,8 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 
 namespace SecurityDriven.TinyORM
@@ -9,7 +12,19 @@ namespace SecurityDriven.TinyORM
 	public sealed class Snapshot
 	{
 		static readonly Dictionary<string, int> s_emptyNameToIndex = new Dictionary<string, int>(0, StringComparer.Ordinal);
-		static readonly Snapshot s_empty = new Snapshot(Util.ZeroLengthArray<string>.Value, Util.ZeroLengthArray<object>.Value, s_emptyNameToIndex);
+		static readonly Snapshot s_empty = new Snapshot(Array.Empty<string>(), Array.Empty<object>(), s_emptyNameToIndex);
+
+		static readonly Type s_stringType = typeof(string);
+		static readonly Type s_dbNullType = typeof(DBNull);
+		static readonly MethodInfo s_normalizeDbNullMethod = typeof(Snapshot).GetMethod(nameof(NormalizeDbNull), BindingFlags.Static | BindingFlags.NonPublic);
+		static readonly MethodInfo s_objectEqualsMethod = ILGen.ObjectType.GetMethod(nameof(object.Equals), BindingFlags.Static | BindingFlags.Public, null, [ILGen.ObjectType, ILGen.ObjectType], null);
+		static readonly MethodInfo s_stringEqualsMethod = s_stringType.GetMethod(nameof(string.Equals), BindingFlags.Static | BindingFlags.Public, null, [s_stringType, s_stringType], null);
+		static readonly MethodInfo s_equalsBoxedValueMethod = typeof(Snapshot).GetMethod(nameof(EqualsBoxedValue), BindingFlags.Static | BindingFlags.NonPublic);
+		static readonly MethodInfo s_equalsBoxedNullableMethod = typeof(Snapshot).GetMethod(nameof(EqualsBoxedNullable), BindingFlags.Static | BindingFlags.NonPublic);
+		static readonly MethodInfo s_diffCollectorAddMethod = typeof(DiffCollector).GetMethod(nameof(DiffCollector.Add), BindingFlags.Instance | BindingFlags.Public);
+
+		static readonly ConcurrentDictionary<Type, RuntimeSnapshotPlan> s_runtimePlans = new(Util.FastTypeComparer.Instance);
+		static readonly Func<Type, RuntimeSnapshotPlan> s_createRuntimePlan = static t => new RuntimeSnapshotPlan(t);
 
 		readonly string[] names;
 		readonly object[] values;
@@ -74,27 +89,27 @@ namespace SecurityDriven.TinyORM
 		/// <summary>Creates a Snapshot of "obj", which can then be compared (diff'ed) against another object or another Snapshot.</summary>
 		public static Snapshot Create<T>(T obj) where T : class
 		{
-			if (obj == null) ThrowArgumentNullException(nameof(obj));
+			ArgumentNullException.ThrowIfNull(obj);
 			if (obj is RowStore rowStore) return Create(rowStore);
 
-			var getters = GetterPlan<T>.Getters;
-			int count = getters.Length;
-			if (count == 0) return s_empty;
-
-			var snapshotValues = new object[count];
-			for (int i = 0; i < count; ++i)
+			if (typeof(T).IsSealed || (typeof(T) != ILGen.ObjectType && object.ReferenceEquals(obj.GetType(), typeof(T))))
 			{
-				var val = getters[i](obj).Item1;
-				snapshotValues[i] = object.ReferenceEquals(val, DBNull.Value) ? null : val;
-			}//for
+				var names = SnapshotPlan<T>.Names;
+				if (names.Length == 0) return s_empty;
 
-			return new Snapshot(GetterPlan<T>.Names, snapshotValues, GetterPlan<T>.NameToIndex);
+				return new Snapshot(names, SnapshotPlan<T>.CaptureValues(obj), SnapshotPlan<T>.NameToIndex);
+			}
+
+			var runtimePlan = s_runtimePlans.GetOrAdd(obj.GetType(), s_createRuntimePlan);
+			if (runtimePlan.Names.Length == 0) return s_empty;
+
+			return new Snapshot(runtimePlan.Names, runtimePlan.CaptureValues(obj), runtimePlan.NameToIndex);
 		}// Create<T>()
 
 		/// <summary>Returns a predicate for changed property names (those that name-match to another "snapshot" but have different values), or a "Snapshot.NoDifference" predicate.</summary>
 		public Predicate<string> Diff(Snapshot snapshot)
 		{
-			if (snapshot == null) ThrowArgumentNullException(nameof(snapshot));
+			ArgumentNullException.ThrowIfNull(snapshot);
 			if (object.ReferenceEquals(this, snapshot)) return NoDifference;
 
 			var thisValues = this.values;
@@ -196,93 +211,305 @@ namespace SecurityDriven.TinyORM
 		/// <summary>Returns a predicate for changed property names (those that name-match to "obj" but have different values), or a "Snapshot.NoDifference" predicate.</summary>
 		public Predicate<string> Diff<T>(T obj) where T : class
 		{
-			if (obj == null) ThrowArgumentNullException(nameof(obj));
+			ArgumentNullException.ThrowIfNull(obj);
 			if (obj is RowStore rowStore) return Diff(rowStore);
 
 			var thisValues = this.values;
-			var getters = GetterPlan<T>.Getters;
-			if (thisValues.Length == 0 || getters.Length == 0) return NoDifference;
+			if (thisValues.Length == 0) return NoDifference;
 
-			var typeNames = GetterPlan<T>.Names;
-			DiffCollector diff = default;
-
-			if (object.ReferenceEquals(this.names, typeNames))
+			if (typeof(T).IsSealed || (typeof(T) != ILGen.ObjectType && object.ReferenceEquals(obj.GetType(), typeof(T))))
 			{
-				for (int i = 0; i < getters.Length; ++i)
-				{
-					var val = getters[i](obj).Item1;
-					if (object.ReferenceEquals(val, DBNull.Value)) val = null;
+				var typeNames = SnapshotPlan<T>.Names;
+				if (typeNames.Length == 0) return NoDifference;
 
-					if (!object.Equals(val, thisValues[i]))
-					{
-						diff.Add(typeNames[i]);
-					}
-				}//for
+				if (object.ReferenceEquals(this.names, typeNames))
+				{
+					// Zero-boxing fused DynamicMethod diff for same-type snapshot
+					DiffCollector diff = default;
+					SnapshotPlan<T>.DiffSameSchema(obj, thisValues, ref diff);
+					return diff.ToPredicate();
+				}
+
+				return DiffByGetters(this.nameToIndex, thisValues, SnapshotPlan<T>.Getters, obj);
+			}
+
+			var runtimePlan = s_runtimePlans.GetOrAdd(obj.GetType(), s_createRuntimePlan);
+			if (runtimePlan.Names.Length == 0) return NoDifference;
+
+			if (object.ReferenceEquals(this.names, runtimePlan.Names))
+			{
+				DiffCollector diff = default;
+				runtimePlan.DiffSameSchema(obj, thisValues, ref diff);
 				return diff.ToPredicate();
 			}
 
-			var thisMap = this.nameToIndex;
-			for (int i = 0; i < typeNames.Length; ++i)
+			return DiffByGetters(this.nameToIndex, thisValues, runtimePlan.Getters, obj);
+		}// Diff<T>()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static Predicate<string> DiffByGetters<TObj>(
+			Dictionary<string, int> thisMap,
+			object[] thisValues,
+			PropertyGetter<TObj>[] getters,
+			TObj obj) where TObj : class
+		{
+			DiffCollector diff = default;
+			for (int i = 0; i < getters.Length; ++i)
 			{
-				string key = typeNames[i];
-				if (thisMap.TryGetValue(key, out int thisIndex))
+				ref readonly var g = ref getters[i];
+				if (thisMap.TryGetValue(g.Name, out int thisIndex))
 				{
-					var val = getters[i](obj).Item1;
+					var val = g.Getter(obj);
 					if (object.ReferenceEquals(val, DBNull.Value)) val = null;
 
 					if (!object.Equals(val, thisValues[thisIndex]))
 					{
-						diff.Add(key);
+						diff.Add(g.Name);
 					}
 				}
 			}//for
 
 			return diff.ToPredicate();
-		}// Diff<T>()
+		}// DiffByGetters<TObj>()
 
 		/// <summary>Represents a predicate that Snapshot.Diff() returns when no differences are found.</summary>
 		public static readonly Predicate<string> NoDifference = static _ => false;
 
-		[MethodImpl(MethodImplOptions.NoInlining)]
-		static void ThrowArgumentNullException(string paramName) => throw new ArgumentNullException(paramName);
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static object NormalizeDbNull(object value) => object.ReferenceEquals(value, DBNull.Value) ? null : value;
 
-		#region GetterPlan<T>
-		static class GetterPlan<T> where T : class
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static bool EqualsBoxedValue<TValue>(object snapshotValue, TValue currentValue) where TValue : struct =>
+			snapshotValue is TValue prev && EqualityComparer<TValue>.Default.Equals(prev, currentValue);
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static bool EqualsBoxedNullable<TValue>(object snapshotValue, TValue? currentValue) where TValue : struct
+		{
+			if (!currentValue.HasValue) return snapshotValue == null;
+			return snapshotValue is TValue prev && EqualityComparer<TValue>.Default.Equals(prev, currentValue.GetValueOrDefault());
+		}// EqualsBoxedNullable<TValue>()
+
+		#region SnapshotPlan<T> & RuntimeSnapshotPlan
+		delegate void DiffSameSchemaDelegate<T>(T obj, object[] snapshotValues, ref DiffCollector diff) where T : class;
+
+		static class SnapshotPlan<T> where T : class
 		{
 			public static readonly string[] Names;
-			public static readonly Func<T, (object, Type)>[] Getters;
 			public static readonly Dictionary<string, int> NameToIndex;
+			public static readonly Func<T, object[]> CaptureValues;
+			public static readonly DiffSameSchemaDelegate<T> DiffSameSchema;
 
-			static GetterPlan()
+			static PropertyGetter<T>[] s_getters;
+			public static PropertyGetter<T>[] Getters => s_getters ??= ReflectionHelper_Shared.GetPropertyGetterArray<T>(typeof(T));
+
+			static SnapshotPlan()
 			{
-				var getterDict = ReflectionHelper_Getter<T>.Getters;
-				int count = getterDict.Count;
+				var type = typeof(T);
+				var props = ReflectionHelper_Shared.GetDistinctProperties(type, forSetter: false);
+				int count = props.Length;
 				if (count == 0)
 				{
-					Names = Util.ZeroLengthArray<string>.Value;
-					Getters = Util.ZeroLengthArray<Func<T, (object, Type)>>.Value;
+					Names = Array.Empty<string>();
 					NameToIndex = s_emptyNameToIndex;
+					CaptureValues = static _ => Array.Empty<object>();
+					DiffSameSchema = static (T _, object[] _, ref DiffCollector _) => { };
 					return;
 				}
 
 				var names = new string[count];
-				var getters = new Func<T, (object, Type)>[count];
 				var nameToIndex = new Dictionary<string, int>(count, StringComparer.Ordinal);
-
-				int i = 0;
-				foreach (var kvp in getterDict)
+				for (int i = 0; i < count; ++i)
 				{
-					names[i] = kvp.Key;
-					getters[i] = kvp.Value;
-					nameToIndex.Add(kvp.Key, i);
-					++i;
-				}//foreach
+					string name = props[i].Name;
+					names[i] = name;
+					nameToIndex.Add(name, i);
+				}//for
 
 				Names = names;
-				Getters = getters;
 				NameToIndex = nameToIndex;
+				CaptureValues = EmitCaptureValues<T>(type, props, castArg0FromObject: false);
+				DiffSameSchema = EmitDiffSameSchema<T>(type, props, castArg0FromObject: false);
 			}//cctor
-		}// class GetterPlan<T>
+		}// class SnapshotPlan<T>
+
+		sealed class RuntimeSnapshotPlan
+		{
+			readonly Type runtimeType;
+			public readonly string[] Names;
+			public readonly Dictionary<string, int> NameToIndex;
+			public readonly Func<object, object[]> CaptureValues;
+			public readonly DiffSameSchemaDelegate<object> DiffSameSchema;
+
+			PropertyGetter<object>[] getters;
+			public PropertyGetter<object>[] Getters => this.getters ??= ReflectionHelper_Shared.GetPropertyGetterArray<object>(this.runtimeType);
+
+			public RuntimeSnapshotPlan(Type runtimeType)
+			{
+				this.runtimeType = runtimeType;
+				var props = ReflectionHelper_Shared.GetDistinctProperties(runtimeType, forSetter: false);
+				int count = props.Length;
+				if (count == 0)
+				{
+					this.Names = Array.Empty<string>();
+					this.NameToIndex = s_emptyNameToIndex;
+					this.CaptureValues = static _ => Array.Empty<object>();
+					this.DiffSameSchema = static (object _, object[] _, ref DiffCollector _) => { };
+					return;
+				}
+
+				var names = new string[count];
+				var nameToIndex = new Dictionary<string, int>(count, StringComparer.Ordinal);
+				for (int i = 0; i < count; ++i)
+				{
+					string name = props[i].Name;
+					names[i] = name;
+					nameToIndex.Add(name, i);
+				}//for
+
+				this.Names = names;
+				this.NameToIndex = nameToIndex;
+				this.CaptureValues = EmitCaptureValues<object>(runtimeType, props, castArg0FromObject: true);
+				this.DiffSameSchema = EmitDiffSameSchema<object>(runtimeType, props, castArg0FromObject: true);
+			}//ctor
+		}// class RuntimeSnapshotPlan
+
+		static Func<TObj, object[]> EmitCaptureValues<TObj>(Type runtimeType, PropertyInfo[] props, bool castArg0FromObject) where TObj : class
+		{
+			int count = props.Length;
+			var dm = new DynamicMethod(
+				name: "TinyORM_SnapCapture_" + runtimeType.Name,
+				returnType: typeof(object[]),
+				parameterTypes: [typeof(TObj)],
+				m: typeof(Snapshot).Module,
+				skipVisibility: true);
+
+			var il = dm.GetILGenerator();
+			var arrLocal = il.DeclareLocal(typeof(object[]));
+			LocalBuilder typedLocal = null;
+
+			if (castArg0FromObject)
+			{
+				typedLocal = il.DeclareLocal(runtimeType);
+				il.Emit(OpCodes.Ldarg_0);
+				il.Emit(OpCodes.Castclass, runtimeType);
+				il.Emit(OpCodes.Stloc, typedLocal);
+			}
+
+			ILGen.EmitLdcI4(il, count);
+			il.Emit(OpCodes.Newarr, ILGen.ObjectType);
+			il.Emit(OpCodes.Stloc, arrLocal);
+
+			for (int i = 0; i < count; ++i)
+			{
+				var p = props[i];
+				var propType = p.PropertyType;
+				var getMethod = p.GetGetMethod(nonPublic: true);
+
+				il.Emit(OpCodes.Ldloc, arrLocal);
+				ILGen.EmitLdcI4(il, i);
+				if (typedLocal != null)
+					il.Emit(OpCodes.Ldloc, typedLocal);
+				else
+					il.Emit(OpCodes.Ldarg_0);
+				ILGen.EmitInstanceCall(il, getMethod, targetKnownNonNull: true);
+
+				if (propType.IsValueType)
+				{
+					il.Emit(OpCodes.Box, propType);
+				}
+				else if (propType == ILGen.ObjectType || propType == s_dbNullType)
+				{
+					il.Emit(OpCodes.Call, s_normalizeDbNullMethod);
+				}
+
+				il.Emit(OpCodes.Stelem_Ref);
+			}//for
+
+			il.Emit(OpCodes.Ldloc, arrLocal);
+			il.Emit(OpCodes.Ret);
+			return dm.CreateDelegate<Func<TObj, object[]>>();
+		}// EmitCaptureValues<TObj>()
+
+		static DiffSameSchemaDelegate<TObj> EmitDiffSameSchema<TObj>(Type runtimeType, PropertyInfo[] props, bool castArg0FromObject) where TObj : class
+		{
+			var dm = new DynamicMethod(
+				name: "TinyORM_SnapDiff_" + runtimeType.Name,
+				returnType: typeof(void),
+				parameterTypes: [typeof(TObj), typeof(object[]), typeof(DiffCollector).MakeByRefType()],
+				m: typeof(Snapshot).Module,
+				skipVisibility: true);
+
+			var il = dm.GetILGenerator();
+			LocalBuilder typedLocal = null;
+
+			if (castArg0FromObject)
+			{
+				typedLocal = il.DeclareLocal(runtimeType);
+				il.Emit(OpCodes.Ldarg_0);
+				il.Emit(OpCodes.Castclass, runtimeType);
+				il.Emit(OpCodes.Stloc, typedLocal);
+			}
+
+			for (int i = 0; i < props.Length; ++i)
+			{
+				var p = props[i];
+				var propType = p.PropertyType;
+				var getMethod = p.GetGetMethod(nonPublic: true);
+
+				// Load snapshotValues[i] and obj.Prop
+				il.Emit(OpCodes.Ldarg_1);
+				ILGen.EmitLdcI4(il, i);
+				il.Emit(OpCodes.Ldelem_Ref);
+
+				if (propType == s_stringType)
+				{
+					il.Emit(OpCodes.Castclass, s_stringType);
+				}
+
+				if (typedLocal != null)
+					il.Emit(OpCodes.Ldloc, typedLocal);
+				else
+					il.Emit(OpCodes.Ldarg_0);
+				ILGen.EmitInstanceCall(il, getMethod, targetKnownNonNull: true);
+
+				if (propType == s_stringType)
+				{
+					il.Emit(OpCodes.Call, s_stringEqualsMethod);
+				}
+				else if (propType.IsValueType)
+				{
+					var nullableUnderlying = Nullable.GetUnderlyingType(propType);
+					if (nullableUnderlying != null)
+					{
+						il.Emit(OpCodes.Call, s_equalsBoxedNullableMethod.MakeGenericMethod(nullableUnderlying));
+					}
+					else
+					{
+						il.Emit(OpCodes.Call, s_equalsBoxedValueMethod.MakeGenericMethod(propType));
+					}
+				}
+				else
+				{
+					if (propType == ILGen.ObjectType || propType == s_dbNullType)
+					{
+						il.Emit(OpCodes.Call, s_normalizeDbNullMethod);
+					}
+					il.Emit(OpCodes.Call, s_objectEqualsMethod);
+				}
+
+				var equalLabel = il.DefineLabel();
+				il.Emit(OpCodes.Brtrue, equalLabel);
+
+				il.Emit(OpCodes.Ldarg_2);
+				il.Emit(OpCodes.Ldstr, p.Name);
+				il.Emit(OpCodes.Call, s_diffCollectorAddMethod);
+
+				il.MarkLabel(equalLabel);
+			}//for
+
+			il.Emit(OpCodes.Ret);
+			return dm.CreateDelegate<DiffSameSchemaDelegate<TObj>>();
+		}// EmitDiffSameSchema<TObj>()
 		#endregion
 
 		#region DiffCollector
@@ -318,7 +545,7 @@ namespace SecurityDriven.TinyORM
 			{
 				if (this.diffSet == null)
 				{
-					this.diffSet = new HashSet<string>(StringComparer.Ordinal) { this.diff0, this.diff1 };
+					this.diffSet = new HashSet<string>(4, StringComparer.Ordinal) { this.diff0, this.diff1 };
 				}
 				this.diffSet.Add(key);
 				this.count = this.diffSet.Count;

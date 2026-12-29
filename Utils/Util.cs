@@ -7,7 +7,6 @@ namespace SecurityDriven.TinyORM.Utils
 {
 	internal static class Util
 	{
-		//========== IntToString() begin ==========
 		const int MAX_CACHED_INT_TO_STRING_ITEMS = 1000;
 		public static readonly NumberFormatInfo InvariantNFI = NumberFormatInfo.InvariantInfo;
 		static readonly string[] _intToStringCache = CreateIntToStringCache();
@@ -29,7 +28,6 @@ namespace SecurityDriven.TinyORM.Utils
 			var cache = _intToStringCache;
 			return (uint)value < (uint)cache.Length ? cache[value] : value.ToString(InvariantNFI);
 		}// IntToString()
-		 //========== IntToString() end ============
 
 		internal sealed class FastTypeComparer : IEqualityComparer<Type>
 		{
@@ -42,11 +40,6 @@ namespace SecurityDriven.TinyORM.Utils
 			public int GetHashCode(Type obj) => RuntimeHelpers.GetHashCode(obj);
 
 			public static readonly FastTypeComparer Instance = new FastTypeComparer();
-		}//class FastTypeComparer
-
-		internal static class ZeroLengthArray<T>
-		{
-			public static readonly T[] Value = Array.Empty<T>();
-		}//class ZeroLengthArray<T>
+		}// class FastTypeComparer
 	}// class Util
 }//ns

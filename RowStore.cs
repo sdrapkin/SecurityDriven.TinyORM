@@ -6,12 +6,10 @@ using System.Runtime.CompilerServices;
 
 namespace SecurityDriven.TinyORM
 {
-	using Utils;
-
 	#region struct RowStore
 	public struct RowStore : IReadOnlyDictionary<string, object>, IDynamicMetaObjectProvider, IEquatable<RowStore>
 	{
-		static readonly FieldNotFound notFound = new FieldNotFound();
+		internal static readonly FieldNotFound NotFound = new FieldNotFound();
 		public object[] RowValues;
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -69,7 +67,7 @@ namespace SecurityDriven.TinyORM
 				var rowValues = this.RowValues;
 				if (!((ResultSetSchema)rowValues[rowValues.Length - 1]).FieldMap.TryGetValue(key, out var index))
 				{
-					return notFound;
+					return NotFound;
 				}
 				var result = rowValues[index];
 				return object.ReferenceEquals(result, DBNull.Value) ? null : result;
@@ -122,7 +120,7 @@ namespace SecurityDriven.TinyORM
 			var rowValues = this.RowValues;
 			if (!((ResultSetSchema)rowValues[rowValues.Length - 1]).FieldMap.TryGetValue(key, out var index))
 			{
-				value = notFound;
+				value = NotFound;
 				return false;
 			}
 			var result = rowValues[index];
@@ -137,7 +135,12 @@ namespace SecurityDriven.TinyORM
 		/// Converts RowStore into an instance of T on a best-effort-match basis. Does not throw on any mismatches.
 		/// </summary>
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public readonly T ToObject<T>() where T : class, new() => ToObject<T>(New<T>.Instance);
+		public readonly T ToObject<T>() where T : class, new()
+		{
+			var rowValues = this.RowValues;
+			var schema = (ResultSetSchema)rowValues[rowValues.Length - 1];
+			return schema.GetRowValuesPlan<T>().CreateAndPopulate(rowValues);
+		}// ToObject<T>()
 
 		/// <summary>
 		/// Converts RowStore into an instance of T on a best-effort-match basis. Does not throw on any mismatches.
@@ -145,27 +148,32 @@ namespace SecurityDriven.TinyORM
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public readonly T ToObject<T>(Func<T> objectFactory) where T : class
 		{
-			if (objectFactory == null) ThrowArgumentNullException(nameof(objectFactory));
+			ArgumentNullException.ThrowIfNull(objectFactory);
 
 			var rowValues = this.RowValues;
 			var schema = (ResultSetSchema)rowValues[rowValues.Length - 1];
-			var slots = schema.GetSetterPlan<T>().Slots;
 			var result = objectFactory();
-
-			for (int i = 0; i < slots.Length; ++i)
-			{
-				ref readonly var slot = ref slots[i];
-				slot.Setter(result, rowValues[slot.ColumnIndex]);
-			}//for
-
+			schema.GetRowValuesPlan<T>().GetPopulator()(rowValues, result);
 			return result;
-		}// ToObject<T>()
+		}// ToObject<T>(Func<T>)
 
 		/// <summary>
 		/// Converts RowStore into an instance of T, and checks existence of all required (non-optional) properties. Failed checks throw an exception.
 		/// </summary>
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public readonly T ToCheckedObject<T>(string[] optionalProperties = null) where T : class, new() => ToCheckedObject<T>(New<T>.Instance, optionalProperties);
+		public readonly T ToCheckedObject<T>(string[] optionalProperties = null) where T : class, new()
+		{
+			var rowValues = this.RowValues;
+			var schema = (ResultSetSchema)rowValues[rowValues.Length - 1];
+			var plan = schema.GetRowValuesPlan<T>();
+
+			if (plan.AllPropertiesMatched)
+			{
+				return plan.CreateAndPopulate(rowValues);
+			}
+
+			return ToCheckedObjectSlow(schema, plan, optionalProperties);
+		}// ToCheckedObject<T>()
 
 		/// <summary>
 		/// Converts RowStore into an instance of T, and checks existence of all required (non-optional) properties. Failed checks throw an exception.
@@ -173,52 +181,47 @@ namespace SecurityDriven.TinyORM
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public readonly T ToCheckedObject<T>(Func<T> objectFactory, string[] optionalProperties = null) where T : class
 		{
-			if (objectFactory == null) ThrowArgumentNullException(nameof(objectFactory));
+			ArgumentNullException.ThrowIfNull(objectFactory);
 
 			var rowValues = this.RowValues;
 			var schema = (ResultSetSchema)rowValues[rowValues.Length - 1];
-			var plan = schema.GetSetterPlan<T>();
+			var plan = schema.GetRowValuesPlan<T>();
 
 			if (plan.AllPropertiesMatched)
 			{
-				var slots = plan.Slots;
 				var result = objectFactory();
-
-				for (int i = 0; i < slots.Length; ++i)
-				{
-					ref readonly var slot = ref slots[i];
-					slot.Setter(result, rowValues[slot.ColumnIndex]);
-				}//for
-
+				plan.GetPopulator()(rowValues, result);
 				return result;
 			}
 
 			return ToCheckedObjectSlow(schema, plan, objectFactory, optionalProperties);
-		}// ToCheckedObject<T>()
+		}// ToCheckedObject<T>(Func<T>)
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
-		readonly T ToCheckedObjectSlow<T>(ResultSetSchema schema, SetterPlan<T> plan, Func<T> objectFactory, string[] optionalProperties) where T : class
+		readonly T ToCheckedObjectSlow<T>(ResultSetSchema schema, RowValuesPlan<T> plan, string[] optionalProperties) where T : class, new()
 		{
-			var checkedData = plan.GetCheckedData(schema);
-			var missingProperties = checkedData.MissingProperties;
-
+			var missingProperties = plan.GetMissingProperties(schema);
 			if (missingProperties.Length > 0)
 			{
 				ValidateMissingProperties<T>(missingProperties, optionalProperties);
 			}
 
-			var rowValues = this.RowValues;
-			var slots = checkedData.Slots;
-			var result = objectFactory();
-
-			for (int i = 0; i < slots.Length; ++i)
-			{
-				ref readonly var slot = ref slots[i];
-				slot.Setter(result, rowValues[slot.ColumnIndex]);
-			}//for
-
-			return result;
+			return plan.GetCheckedCreateAndPopulate()(this.RowValues);
 		}// ToCheckedObjectSlow<T>()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		readonly T ToCheckedObjectSlow<T>(ResultSetSchema schema, RowValuesPlan<T> plan, Func<T> objectFactory, string[] optionalProperties) where T : class
+		{
+			var missingProperties = plan.GetMissingProperties(schema);
+			if (missingProperties.Length > 0)
+			{
+				ValidateMissingProperties<T>(missingProperties, optionalProperties);
+			}
+
+			var result = objectFactory();
+			plan.GetCheckedPopulator()(this.RowValues, result);
+			return result;
+		}// ToCheckedObjectSlow<T>(Func<T>)
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void ValidateMissingProperties<T>(string[] missingProperties, string[] optionalProperties)
@@ -262,7 +265,7 @@ namespace SecurityDriven.TinyORM
 
 		static IEnumerable<object> GetValuesIterator(object[] rowValues)
 		{
-			if (rowValues == null) return Util.ZeroLengthArray<object>.Value;
+			if (rowValues == null) return Array.Empty<object>();
 			return IterateValues(rowValues);
 
 			static IEnumerable<object> IterateValues(object[] values)
@@ -283,11 +286,8 @@ namespace SecurityDriven.TinyORM
 		static void ThrowColumnNotFoundException(string arg) => throw new ArgumentException("\"" + arg + "\" column is not found.");
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
-		static void ThrowArgumentNullException(string paramName) => throw new ArgumentNullException(paramName);
-
-		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void ThrowMissingPropertyException(Type targetType, string propertyName) =>
-			throw new Exception(string.Format("RowStore has no match for class [{0}] property [{1}].", targetType, propertyName));
+			throw new Exception($"RowStore has no match for class [{targetType}] property [{propertyName}].");
 
 		#region struct Enumerator
 		public struct Enumerator : IEnumerator<KeyValuePair<string, object>>
@@ -308,7 +308,7 @@ namespace SecurityDriven.TinyORM
 				else
 				{
 					this.rowValues = null;
-					this.fieldNames = Util.ZeroLengthArray<string>.Value;
+					this.fieldNames = Array.Empty<string>();
 				}
 				this.index = 0;
 				this.current = default;
@@ -346,7 +346,7 @@ namespace SecurityDriven.TinyORM
 
 			[MethodImpl(MethodImplOptions.AggressiveInlining)]
 			public readonly void Dispose() { }
-		}//struct Enumerator
+		}// struct Enumerator
 		#endregion
 	}// struct RowStore
 	#endregion
@@ -357,6 +357,6 @@ namespace SecurityDriven.TinyORM
 		internal FieldNotFound() { }
 		[System.Diagnostics.CodeAnalysis.SuppressMessage("Microsoft.Design", "CA1065:DoNotRaiseExceptionsInUnexpectedLocations")]
 		public sealed override string ToString() => throw new NotImplementedException(@"Field not found. Use ""obj is FieldNotFound"" instead of .ToString().");
-	}//class FieldNotFound
+	}// class FieldNotFound
 	#endregion
 }//ns

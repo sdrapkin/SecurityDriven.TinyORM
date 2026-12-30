@@ -24,6 +24,9 @@ namespace SecurityDriven.TinyORM
 		static readonly ResultSetSchema[] s_schemaCache = new ResultSetSchema[SCHEMA_CACHE_SIZE];
 		static readonly ResultSetSchema s_emptySchema0 = new ResultSetSchema(0, new Dictionary<string, int>(0, StringComparer.Ordinal), Array.Empty<string>());
 
+		[ThreadStatic] static ResultSetSchema t_lastSchema0;
+		[ThreadStatic] static ResultSetSchema t_lastSchema1;
+
 		public readonly int ResultSetId;
 		public readonly Dictionary<string, int> FieldMap;
 		public readonly string[] FieldNames;
@@ -49,6 +52,18 @@ namespace SecurityDriven.TinyORM
 					: new ResultSetSchema(resultSetId, new Dictionary<string, int>(0, StringComparer.Ordinal), Array.Empty<string>());
 			}
 
+			var last = resultSetId == 0 ? t_lastSchema0 : (resultSetId == 1 ? t_lastSchema1 : null);
+			if (last != null && last.FieldNames.Length == fieldCount && NamesMatch(reader, last.FieldNames))
+			{
+				return last;
+			}
+
+			return GetOrCreateSlow(reader, resultSetId, fieldCount);
+		}// GetOrCreate()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static ResultSetSchema GetOrCreateSlow(SqlDataReader reader, int resultSetId, int fieldCount)
+		{
 			uint hash = (uint)(resultSetId * 397) ^ (uint)fieldCount;
 			for (int i = 0; i < fieldCount; ++i)
 			{
@@ -57,25 +72,36 @@ namespace SecurityDriven.TinyORM
 
 			int slot = (int)(hash & (SCHEMA_CACHE_SIZE - 1));
 			var cached = Volatile.Read(ref s_schemaCache[slot]);
-			if (cached != null && cached.ResultSetId == resultSetId && cached.FieldNames.Length == fieldCount)
+			ResultSetSchema result;
+			if (cached != null && cached.ResultSetId == resultSetId && cached.FieldNames.Length == fieldCount && NamesMatch(reader, cached.FieldNames))
 			{
-				var cachedNames = cached.FieldNames;
-				bool allMatch = true;
-				for (int i = 0; i < fieldCount; ++i)
-				{
-					string colName = reader.GetName(i);
-					if (!object.ReferenceEquals(cachedNames[i], colName) && !string.Equals(cachedNames[i], colName, StringComparison.Ordinal))
-					{
-						allMatch = false;
-						break;
-					}
-				}//for
-
-				if (allMatch) return cached;
+				result = cached;
+			}
+			else
+			{
+				result = CreateAndCache(reader, resultSetId, fieldCount, slot);
 			}
 
-			return CreateAndCache(reader, resultSetId, fieldCount, slot);
-		}// GetOrCreate()
+			if (resultSetId == 0) t_lastSchema0 = result;
+			else if (resultSetId == 1) t_lastSchema1 = result;
+
+			return result;
+		}// GetOrCreateSlow()
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static bool NamesMatch(SqlDataReader reader, string[] cachedNames)
+		{
+			for (int i = 0; i < cachedNames.Length; ++i)
+			{
+				string colName = reader.GetName(i);
+				string cachedName = cachedNames[i];
+				if (!object.ReferenceEquals(cachedName, colName) && !string.Equals(cachedName, colName, StringComparison.Ordinal))
+				{
+					return false;
+				}
+			}//for
+			return true;
+		}// NamesMatch()
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static ResultSetSchema CreateAndCache(SqlDataReader reader, int resultSetId, int fieldCount, int slot)

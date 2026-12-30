@@ -334,40 +334,33 @@ namespace SecurityDriven.TinyORM.Utils
 				if (names.Length != types.Length) return false;
 
 				var dataTypeNames = entry.DataTypeNames;
-				if (dataTypeNames == null)
+				if (dataTypeNames != null)
 				{
-					for (int i = 0; i < names.Length; ++i)
-					{
-						if (!object.ReferenceEquals(types[i], reader.GetFieldType(i))) return false;
-
-						string colName = reader.GetName(i);
-						if (!object.ReferenceEquals(names[i], colName) && !string.Equals(names[i], colName, StringComparison.Ordinal))
-						{
-							return false;
-						}
-					}//for
-					return true;
+					return MatchesWithDataTypeNames(names, types, dataTypeNames, reader);
 				}
 
+				for (int i = 0; i < names.Length; ++i)
+				{
+					if (!object.ReferenceEquals(types[i], reader.GetFieldType(i))) return false;
+					if (!string.Equals(names[i], reader.GetName(i))) return false;
+				}//for
+				return true;
+			}// Matches()
+
+			[MethodImpl(MethodImplOptions.NoInlining)]
+			static bool MatchesWithDataTypeNames(string[] names, Type[] types, string[] dataTypeNames, SqlDataReader reader)
+			{
 				if (dataTypeNames.Length != names.Length) return false;
 				for (int i = 0; i < names.Length; ++i)
 				{
-					if (!object.ReferenceEquals(types[i], reader.GetFieldType(i)))
-					{
-						return false;
-					}
-
-					string colName = reader.GetName(i);
-					if (!object.ReferenceEquals(names[i], colName) && !string.Equals(names[i], colName, StringComparison.Ordinal))
-					{
-						return false;
-					}
+					if (!object.ReferenceEquals(types[i], reader.GetFieldType(i))) return false;
+					if (!string.Equals(names[i], reader.GetName(i))) return false;
 
 					string expectedDt = dataTypeNames[i];
 					if (expectedDt != null)
 					{
 						string dtName = reader.GetDataTypeName(i);
-						if (!object.ReferenceEquals(expectedDt, dtName) && !string.Equals(expectedDt, dtName, StringComparison.OrdinalIgnoreCase))
+						if (!string.Equals(expectedDt, dtName, StringComparison.OrdinalIgnoreCase))
 						{
 							return false;
 						}
@@ -375,7 +368,7 @@ namespace SecurityDriven.TinyORM.Utils
 				}//for
 
 				return true;
-			}// Matches()
+			}// MatchesWithDataTypeNames()
 
 			[MethodImpl(MethodImplOptions.NoInlining)]
 			static SchemaEntry<T> GetOrAddSlow(SqlDataReader reader, int fieldCount)
@@ -538,11 +531,11 @@ namespace SecurityDriven.TinyORM.Utils
 			var entityLocal = il.DeclareLocal(targetType);
 
 			il.Emit(OpCodes.Newobj, ctor);
-			il.Emit(OpCodes.Stloc, entityLocal);
+			EmitStloc(il, entityLocal);
 
 			EmitPropertyAssignments<T>(il, entityLocal, columnNames, columnTypes, dataTypeNames, notNullMask);
 
-			il.Emit(OpCodes.Ldloc, entityLocal);
+			EmitLdloc(il, entityLocal);
 			il.Emit(OpCodes.Ret);
 
 			return dm.CreateDelegate<Func<SqlDataReader, T>>();
@@ -603,7 +596,7 @@ namespace SecurityDriven.TinyORM.Utils
 		{
 			// Push target entity onto stack
 			if (entityLocal != null)
-				il.Emit(OpCodes.Ldloc, entityLocal);
+				EmitLdloc(il, entityLocal);
 			else
 				il.Emit(OpCodes.Ldarg_1);
 
@@ -883,6 +876,22 @@ namespace SecurityDriven.TinyORM.Utils
 			if (type == typeof(float)) return s_sqlSingleInfo;
 			return null;
 		}// GetSqlTypeReaderInfo()
+
+		static void EmitLdloc(ILGenerator il, LocalBuilder local)
+		{
+			int idx = local.LocalIndex;
+			switch (idx)
+			{
+				case 0: il.Emit(OpCodes.Ldloc_0); break;
+				case 1: il.Emit(OpCodes.Ldloc_1); break;
+				case 2: il.Emit(OpCodes.Ldloc_2); break;
+				case 3: il.Emit(OpCodes.Ldloc_3); break;
+				default:
+					if (idx <= 255) il.Emit(OpCodes.Ldloc_S, (byte)idx);
+					else il.Emit(OpCodes.Ldloc, local);
+					break;
+			}
+		}// EmitLdloc()
 
 		static void EmitStloc(ILGenerator il, LocalBuilder local)
 		{

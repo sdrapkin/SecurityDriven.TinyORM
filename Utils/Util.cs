@@ -26,8 +26,11 @@ namespace SecurityDriven.TinyORM.Utils
 		public static string IntToString(int value)
 		{
 			var cache = _intToStringCache;
-			return (uint)value < (uint)cache.Length ? cache[value] : value.ToString(InvariantNFI);
+			return (uint)value < (uint)cache.Length ? cache[value] : IntToStringSlow(value);
 		}// IntToString()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static string IntToStringSlow(int value) => value.ToString(InvariantNFI);
 
 		internal sealed class FastTypeComparer : IEqualityComparer<Type>
 		{

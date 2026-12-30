@@ -906,9 +906,7 @@ namespace SecurityDriven.TinyORM.Extensions
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		static bool IsSqlIdentifierChar(char c)
 		{
-			return (uint)(c - 'a') <= ('z' - 'a')
-				|| (uint)(c - 'A') <= ('Z' - 'A')
-				|| (uint)(c - '0') <= ('9' - '0')
+			return char.IsAsciiLetterOrDigit(c)
 				|| c == '_'
 				|| c == '$'
 				|| c == '#'
@@ -930,6 +928,12 @@ namespace SecurityDriven.TinyORM.Extensions
 
 		#region DynamicMethod ParameterBinder<TParamType>
 		delegate void ParameterBindDelegate<TParamType>(ref string sql, SqlParameterCollection parameters, TParamType param) where TParamType : class;
+
+		struct RuntimeBinderCache
+		{
+			public Type Type;
+			public ParameterBindDelegate<object> Binder;
+		}// struct RuntimeBinderCache
 
 		const BindingFlags StaticNonPublicFlags = BindingFlags.Static | BindingFlags.NonPublic;
 
@@ -984,21 +988,37 @@ namespace SecurityDriven.TinyORM.Extensions
 		static readonly ConcurrentDictionary<Type, ParameterBindDelegate<object>> s_runtimeBinders = new(Util.FastTypeComparer.Instance);
 		static readonly Func<Type, ParameterBindDelegate<object>> s_createRuntimeBinder = CreateRuntimeBinder;
 
+		[ThreadStatic] static RuntimeBinderCache t_lastRuntimeBinder;
+
 		static MethodInfo GetHelper(string name) => typeof(CommandExtensions).GetMethod(name, StaticNonPublicFlags);
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		static void BindRuntimeObject(ref string sql, SqlParameterCollection parameters, object param)
 		{
 			var runtimeType = param.GetType();
-			var binder = s_runtimeBinders.TryGetValue(runtimeType, out var cached)
-				? cached
-				: GetOrAddRuntimeBinderSlow(runtimeType);
-			binder(ref sql, parameters, param);
+			ref var last = ref t_lastRuntimeBinder;
+			if (object.ReferenceEquals(last.Type, runtimeType))
+			{
+				last.Binder(ref sql, parameters, param);
+				return;
+			}
+
+			BindRuntimeObjectSlow(ref sql, parameters, param, runtimeType);
 		}// BindRuntimeObject()
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
-		static ParameterBindDelegate<object> GetOrAddRuntimeBinderSlow(Type runtimeType) =>
-			s_runtimeBinders.GetOrAdd(runtimeType, s_createRuntimeBinder);
+		static void BindRuntimeObjectSlow(ref string sql, SqlParameterCollection parameters, object param, Type runtimeType)
+		{
+			if (!s_runtimeBinders.TryGetValue(runtimeType, out var binder))
+			{
+				binder = s_runtimeBinders.GetOrAdd(runtimeType, s_createRuntimeBinder);
+			}
+
+			ref var last = ref t_lastRuntimeBinder;
+			last.Binder = binder;
+			last.Type = runtimeType;
+			binder(ref sql, parameters, param);
+		}// BindRuntimeObjectSlow()
 
 		static ParameterBindDelegate<object> CreateRuntimeBinder(Type runtimeType)
 		{
@@ -1262,11 +1282,7 @@ namespace SecurityDriven.TinyORM.Extensions
 				{
 					BindParametersFromDictionary(ref sql, parameters, dictParam);
 				}
-				else if (typeof(TParamType).IsSealed)
-				{
-					ParameterBinder<TParamType>.Bind(ref sql, parameters, param);
-				}
-				else if (typeof(TParamType) != ILGen.ObjectType && object.ReferenceEquals(param.GetType(), typeof(TParamType)))
+				else if (typeof(TParamType) != typeof(object) && param.GetType() == typeof(TParamType))
 				{
 					ParameterBinder<TParamType>.Bind(ref sql, parameters, param);
 				}
@@ -1309,20 +1325,10 @@ namespace SecurityDriven.TinyORM.Extensions
 		}// class WrappedSqlEntry
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		internal static string WrapSqlIfUnmodified(string originalSql, string effectiveSql, bool isBatch)
-		{
-			if (!object.ReferenceEquals(originalSql, effectiveSql))
-			{
-				// Transient IN (@List)-expanded SQL: skip cache to avoid evicting static queries
-				return string.Concat(isBatch ? CMD_HEADER_QUERYBATCH : CMD_HEADER, effectiveSql, CMD_FOOTER);
-			}
-
-			return GetWrappedSql(effectiveSql, isBatch);
-		}// WrapSqlIfUnmodified()
-
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		internal static string GetWrappedSql(string sql, bool isBatch)
 		{
+			ArgumentNullException.ThrowIfNull(sql);
+
 			int slot = (RuntimeHelpers.GetHashCode(sql) ^ (isBatch ? 1 : 0)) & (WRAPPED_SQL_CACHE_SIZE - 1);
 			var entry = Volatile.Read(ref s_wrappedSqlCache[slot]);
 			if (entry != null && entry.IsBatch == isBatch && object.ReferenceEquals(entry.RawSql, sql))

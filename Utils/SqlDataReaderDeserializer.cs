@@ -85,13 +85,11 @@ namespace SecurityDriven.TinyORM.Utils
 		static byte[] ReadUtf8BytesFromString(SqlDataReader reader, int ordinal) =>
 			Encoding.UTF8.GetBytes(reader.GetString(ordinal));
 
-		[ThreadStatic] static char[] t_charBuffer;
-
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		static char ReadChar(SqlDataReader reader, int ordinal)
 		{
-			var buf = t_charBuffer ??= new char[1];
-			return reader.GetChars(ordinal, 0, buf, 0, 1) > 0 ? buf[0] : '\0';
+			string s = reader.GetString(ordinal);
+			return s.Length > 0 ? s[0] : '\0';
 		}// ReadChar()
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]

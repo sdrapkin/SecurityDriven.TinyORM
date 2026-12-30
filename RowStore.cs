@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Dynamic;
 using System.Linq.Expressions;
 using System.Runtime.CompilerServices;
@@ -151,8 +152,9 @@ namespace SecurityDriven.TinyORM
 
 			var rowValues = this.RowValues;
 			var schema = (ResultSetSchema)rowValues[rowValues.Length - 1];
+			var populator = schema.GetRowValuesPlan<T>().GetPopulator();
 			var result = objectFactory();
-			schema.GetRowValuesPlan<T>().GetPopulator()(rowValues, result);
+			populator(rowValues, result);
 			return result;
 		}// ToObject<T>(Func<T>)
 
@@ -188,8 +190,9 @@ namespace SecurityDriven.TinyORM
 
 			if (plan.AllPropertiesMatched)
 			{
+				var populator = plan.GetPopulator();
 				var result = objectFactory();
-				plan.GetPopulator()(rowValues, result);
+				populator(rowValues, result);
 				return result;
 			}
 
@@ -217,8 +220,9 @@ namespace SecurityDriven.TinyORM
 				ValidateMissingProperties<T>(missingProperties, optionalProperties);
 			}
 
+			var populator = plan.GetCheckedPopulator();
 			var result = objectFactory();
-			plan.GetCheckedPopulator()(rowValues, result);
+			populator(rowValues, result);
 			return result;
 		}// ToCheckedObjectSlow<T>(Func<T>)
 
@@ -278,12 +282,15 @@ namespace SecurityDriven.TinyORM
 			}// IterateValues()
 		}// GetValuesIterator()
 
+		[DoesNotReturn]
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void ThrowIndexOutOfRangeException() => throw new IndexOutOfRangeException("Index was outside the bounds of the array.");
 
+		[DoesNotReturn]
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void ThrowColumnNotFoundException(string arg) => throw new ArgumentException("\"" + arg + "\" column is not found.");
 
+		[DoesNotReturn]
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void ThrowMissingPropertyException(Type targetType, string propertyName) =>
 			throw new Exception($"RowStore has no match for class [{targetType}] property [{propertyName}].");

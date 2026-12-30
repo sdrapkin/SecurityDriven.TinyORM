@@ -41,6 +41,8 @@ namespace SecurityDriven.TinyORM
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public QueryBatch AddQuery<TParamType>(string sql, TParamType param) where TParamType : class
 		{
+			ArgumentNullException.ThrowIfNull(sql);
+
 			Dictionary<string, (object, Type)> paramDictionary;
 			if (param == null)
 				paramDictionary = null;
@@ -56,6 +58,8 @@ namespace SecurityDriven.TinyORM
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public QueryBatch AddQuery(string sql)
 		{
+			ArgumentNullException.ThrowIfNull(sql);
+
 			this.queryList.Add(new NameValueTypeTuple(sql, null));
 			return this;
 		}// AddQuery() - parameterless

@@ -267,6 +267,7 @@ namespace SecurityDriven.TinyORM.Tests
 			}
 
 			var after = DateTime.UtcNow.AddSeconds(2);
+			long prevTicks = 0;
 
 			for (int i = 0; i < count; ++i)
 			{
@@ -276,19 +277,39 @@ namespace SecurityDriven.TinyORM.Tests
 
 				if (i > 0)
 				{
-					// Strict SQL Server uniqueidentifier sort order (SqlGuid.CompareTo matches SQL Server clustered index order)
-					Assert.IsLessThan(0, new SqlGuid(guids[i - 1]).CompareTo(new SqlGuid(guids[i])),
-						$"SQL sort order violated at index {i}: {guids[i - 1]} vs {guids[i]}");
+					// Wall-clock timestamps are non-decreasing; same-tick ties are disambiguated by 64-bit random bits
+					Assert.IsTrue(prevTicks <= extracted.Ticks,
+						$"Extracted timestamp moved backward at index {i}: {prevTicks} > {extracted.Ticks}");
 
-					// Full 100ns timestamp monotonicity preserved through ExtractDateTimeUtc()
-					Assert.IsLessThan(extracted.Ticks, guids[i - 1].ExtractDateTimeUtc().Ticks,
-						$"Extracted timestamp did not strictly advance at index {i}");
+					// Whenever the 100ns timestamp advances, SQL Server uniqueidentifier sort order must be strictly increasing
+					if (prevTicks < extracted.Ticks)
+					{
+						Assert.IsLessThan(0, new SqlGuid(guids[i - 1]).CompareTo(new SqlGuid(guids[i])),
+							$"SQL sort order violated at index {i}: {guids[i - 1]} vs {guids[i]}");
+					}
 				}
+
+				prevTicks = extracted.Ticks;
+			}
+
+			Assert.AreEqual(count, guids.Distinct().Count(), "Duplicate SequentialGuid detected in tight single-thread loop.");
+
+			// Deterministic 100ns SqlGuid sort-order check across the 16-bit rollover (bytes 8..9 -> bytes 10..15)
+			long boundaryStartTicks = (DateTime.UtcNow.Ticks & ~0xFFFFL) | 0xFF9CL;
+			Guid prevExplicit = SequentialGuid.NewSequentialGuid(new DateTime(boundaryStartTicks, DateTimeKind.Utc));
+			for (int i = 1; i < 200; ++i)
+			{
+				var ts = new DateTime(boundaryStartTicks + i, DateTimeKind.Utc);
+				Guid curExplicit = SequentialGuid.NewSequentialGuid(ts);
+				Assert.AreEqual(ts, curExplicit.ExtractDateTimeUtc());
+				Assert.IsLessThan(0, new SqlGuid(prevExplicit).CompareTo(new SqlGuid(curExplicit)),
+					$"SQL sort order violated at 100ns step {i}: {prevExplicit} vs {curExplicit}");
+				prevExplicit = curExplicit;
 			}
 
 			// Multi-threaded uniqueness stress test
 			const int threads = 8;
-			const int perThread = 2000;
+			const int perThread = 5000;
 			var bag = new ConcurrentBag<Guid>();
 
 			Parallel.For(0, threads, _ =>
@@ -306,10 +327,12 @@ namespace SecurityDriven.TinyORM.Tests
 		public async Task SequentialGuid_OrderMatchesSqlServerClusteredIndexOrder()
 		{
 			const int count = 200;
+			// Step 100ns at a time across the 0xFFFF -> 0x10000 carry boundary to exercise all 8 timestamp bytes in SQL Server
+			long startTicks = (DateTime.UtcNow.Ticks & ~0xFFFFL) | 0xFF9CL;
 			var generated = new Guid[count];
 			for (int i = 0; i < count; ++i)
 			{
-				generated[i] = SequentialGuid.NewSequentialGuid();
+				generated[i] = SequentialGuid.NewSequentialGuid(new DateTime(startTicks + i, DateTimeKind.Utc));
 			}
 
 			using var ts = DbContext.CreateTransactionScope();

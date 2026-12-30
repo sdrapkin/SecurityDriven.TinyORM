@@ -18,13 +18,14 @@ namespace SecurityDriven.TinyORM.Utils
 		{
 			if ((uint)capacity <= MAX_SIZE)
 			{
-				StringBuilder cachedInstance = _cachedInstance;
+				ref StringBuilder slot = ref _cachedInstance;
+				StringBuilder cachedInstance = slot;
 				if (cachedInstance != null && capacity <= cachedInstance.Capacity)
 				{
-					_cachedInstance = null;
+					slot = null;
 					return cachedInstance;
 				}
-				return new StringBuilder(capacity < DEFAULT_CAPACITY ? DEFAULT_CAPACITY : capacity);
+				if (capacity < DEFAULT_CAPACITY) capacity = DEFAULT_CAPACITY;
 			}
 			return new StringBuilder(capacity);
 		}// Acquire()

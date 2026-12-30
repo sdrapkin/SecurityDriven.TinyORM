@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace SecurityDriven.TinyORM
 {
@@ -76,9 +77,10 @@ namespace SecurityDriven.TinyORM
 		public QueryBatch Append(QueryBatch queryBatch)
 		{
 			ArgumentNullException.ThrowIfNull(queryBatch);
-			if (queryBatch.queryList.Count > 0)
+			var source = CollectionsMarshal.AsSpan(queryBatch.queryList);
+			if (!source.IsEmpty)
 			{
-				this.queryList.AddRange(queryBatch.queryList);
+				this.queryList.AddRange(source);
 			}
 			return this;
 		}// Append()
@@ -86,6 +88,16 @@ namespace SecurityDriven.TinyORM
 		public QueryBatch Append(IEnumerable<QueryBatch> queryBatchList)
 		{
 			ArgumentNullException.ThrowIfNull(queryBatchList);
+
+			if (queryBatchList is QueryBatch[] array)
+			{
+				return AppendSpan(array);
+			}
+
+			if (queryBatchList is List<QueryBatch> list)
+			{
+				return AppendSpan(CollectionsMarshal.AsSpan(list));
+			}
 
 			if (queryBatchList is IReadOnlyList<QueryBatch> readOnlyList)
 			{
@@ -105,10 +117,10 @@ namespace SecurityDriven.TinyORM
 
 				for (int i = 0; i < listCount; ++i)
 				{
-					var sourceList = readOnlyList[i].queryList;
-					if (sourceList.Count > 0)
+					var source = CollectionsMarshal.AsSpan(readOnlyList[i].queryList);
+					if (!source.IsEmpty)
 					{
-						this.queryList.AddRange(sourceList);
+						this.queryList.AddRange(source);
 					}
 				}//for
 
@@ -122,6 +134,33 @@ namespace SecurityDriven.TinyORM
 
 			return this;
 		}// Append()
+
+		QueryBatch AppendSpan(ReadOnlySpan<QueryBatch> batches)
+		{
+			if (batches.IsEmpty) return this;
+
+			int totalToAdd = 0;
+			for (int i = 0; i < batches.Length; ++i)
+			{
+				var batch = batches[i];
+				if (batch == null) ThrowArgumentNullException("queryBatchList");
+				totalToAdd += batch.queryList.Count;
+			}//for
+
+			if (totalToAdd == 0) return this;
+			this.queryList.EnsureCapacity(this.queryList.Count + totalToAdd);
+
+			for (int i = 0; i < batches.Length; ++i)
+			{
+				var source = CollectionsMarshal.AsSpan(batches[i].queryList);
+				if (!source.IsEmpty)
+				{
+					this.queryList.AddRange(source);
+				}
+			}//for
+
+			return this;
+		}// AppendSpan()
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void ThrowArgumentNullException(string paramName) => throw new ArgumentNullException(paramName);

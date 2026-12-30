@@ -93,11 +93,10 @@ namespace SecurityDriven.TinyORM
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		readonly System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => new Enumerator(this.RowValues);
 
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public readonly override string ToString() => string.Join(Environment.NewLine, this);
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public readonly override int GetHashCode() => this.RowValues?.GetHashCode() ?? 0;
+		public readonly override int GetHashCode() => RuntimeHelpers.GetHashCode(this.RowValues);
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public readonly override bool Equals(object obj) => obj is RowStore rowStore && Equals(rowStore);
@@ -172,7 +171,7 @@ namespace SecurityDriven.TinyORM
 				return plan.CreateAndPopulate(rowValues);
 			}
 
-			return ToCheckedObjectSlow(schema, plan, optionalProperties);
+			return ToCheckedObjectSlow(rowValues, schema, plan, optionalProperties);
 		}// ToCheckedObject<T>()
 
 		/// <summary>
@@ -194,11 +193,11 @@ namespace SecurityDriven.TinyORM
 				return result;
 			}
 
-			return ToCheckedObjectSlow(schema, plan, objectFactory, optionalProperties);
+			return ToCheckedObjectSlow(rowValues, schema, plan, objectFactory, optionalProperties);
 		}// ToCheckedObject<T>(Func<T>)
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
-		readonly T ToCheckedObjectSlow<T>(ResultSetSchema schema, RowValuesPlan<T> plan, string[] optionalProperties) where T : class, new()
+		readonly T ToCheckedObjectSlow<T>(object[] rowValues, ResultSetSchema schema, RowValuesPlan<T> plan, string[] optionalProperties) where T : class, new()
 		{
 			var missingProperties = plan.GetMissingProperties(schema);
 			if (missingProperties.Length > 0)
@@ -206,11 +205,11 @@ namespace SecurityDriven.TinyORM
 				ValidateMissingProperties<T>(missingProperties, optionalProperties);
 			}
 
-			return plan.GetCheckedCreateAndPopulate()(this.RowValues);
+			return plan.GetCheckedCreateAndPopulate()(rowValues);
 		}// ToCheckedObjectSlow<T>()
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
-		readonly T ToCheckedObjectSlow<T>(ResultSetSchema schema, RowValuesPlan<T> plan, Func<T> objectFactory, string[] optionalProperties) where T : class
+		readonly T ToCheckedObjectSlow<T>(object[] rowValues, ResultSetSchema schema, RowValuesPlan<T> plan, Func<T> objectFactory, string[] optionalProperties) where T : class
 		{
 			var missingProperties = plan.GetMissingProperties(schema);
 			if (missingProperties.Length > 0)
@@ -219,7 +218,7 @@ namespace SecurityDriven.TinyORM
 			}
 
 			var result = objectFactory();
-			plan.GetCheckedPopulator()(this.RowValues, result);
+			plan.GetCheckedPopulator()(rowValues, result);
 			return result;
 		}// ToCheckedObjectSlow<T>(Func<T>)
 
@@ -231,7 +230,7 @@ namespace SecurityDriven.TinyORM
 				ThrowMissingPropertyException(typeof(T), missingProperties[0]);
 			}
 
-			if (optionalProperties.Length <= 8)
+			if ((long)missingProperties.Length * optionalProperties.Length <= 64)
 			{
 				for (int i = 0; i < missingProperties.Length; ++i)
 				{
@@ -265,7 +264,7 @@ namespace SecurityDriven.TinyORM
 
 		static IEnumerable<object> GetValuesIterator(object[] rowValues)
 		{
-			if (rowValues == null) return Array.Empty<object>();
+			if (rowValues == null || rowValues.Length <= 1) return Array.Empty<object>();
 			return IterateValues(rowValues);
 
 			static IEnumerable<object> IterateValues(object[] values)

@@ -20,7 +20,8 @@ namespace SecurityDriven.TinyORM
 	#region ResultSetSchema
 	public sealed class ResultSetSchema
 	{
-		const int SCHEMA_CACHE_SIZE = 1024; // power of 2
+		const int SCHEMA_CACHE_BITS = 10;
+		const int SCHEMA_CACHE_SIZE = 1 << SCHEMA_CACHE_BITS; // 1024
 		static readonly ResultSetSchema[] s_schemaCache = new ResultSetSchema[SCHEMA_CACHE_SIZE];
 		static readonly ResultSetSchema s_emptySchema0 = new ResultSetSchema(0, new Dictionary<string, int>(0, StringComparer.Ordinal), Array.Empty<string>());
 
@@ -64,13 +65,13 @@ namespace SecurityDriven.TinyORM
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static ResultSetSchema GetOrCreateSlow(SqlDataReader reader, int resultSetId, int fieldCount)
 		{
-			uint hash = (uint)(resultSetId * 397) ^ (uint)fieldCount;
+			uint hash = ((uint)resultSetId * 0x9E3779B9u) ^ (uint)fieldCount;
 			for (int i = 0; i < fieldCount; ++i)
 			{
-				hash = BitOperations.RotateLeft(hash, 5) ^ (uint)reader.GetName(i).GetHashCode(StringComparison.Ordinal);
+				hash = (BitOperations.RotateLeft(hash, 5) + hash) ^ (uint)reader.GetName(i).GetHashCode(StringComparison.Ordinal);
 			}//for
 
-			int slot = (int)(hash & (SCHEMA_CACHE_SIZE - 1));
+			int slot = (int)(((hash ^ (hash >> 16)) * 0x9E3779B9u) >> (32 - SCHEMA_CACHE_BITS));
 			var cached = Volatile.Read(ref s_schemaCache[slot]);
 			ResultSetSchema result;
 			if (cached != null && cached.ResultSetId == resultSetId && cached.FieldNames.Length == fieldCount && NamesMatch(reader, cached.FieldNames))

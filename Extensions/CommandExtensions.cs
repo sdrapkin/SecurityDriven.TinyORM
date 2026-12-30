@@ -541,6 +541,146 @@ namespace SecurityDriven.TinyORM.Extensions
 			}
 		}// ProcessParameter()
 
+		#region IN-List & Expanded-SQL Caches
+		const int IN_LIST_CACHE_SIZE = 256; // power of 2
+		const int IN_LIST_MAX_CACHED_COUNT = 256;
+		static readonly InListEntry[] s_inListCache = new InListEntry[IN_LIST_CACHE_SIZE];
+
+		sealed class InListEntry
+		{
+			public readonly string RawName;
+			public readonly string SqlParamName;
+			public readonly string[] Names;
+			public readonly string Csv;
+
+			[MethodImpl(MethodImplOptions.AggressiveInlining)]
+			public InListEntry(string rawName, string sqlParamName, string[] names, string csv)
+			{
+				this.RawName = rawName;
+				this.SqlParamName = sqlParamName;
+				this.Names = names;
+				this.Csv = csv;
+			}//ctor
+		}// class InListEntry
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static string EnsureAtPrefix(string name) => (name.Length > 0 && name[0] == '@') ? name : "@" + name;
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static InListEntry GetInListEntry(string rawName, int count)
+		{
+			int slot = ((string.GetHashCode(rawName, StringComparison.Ordinal) * 397) ^ count) & (IN_LIST_CACHE_SIZE - 1);
+			var entry = Volatile.Read(ref s_inListCache[slot]);
+			if (entry != null
+				&& entry.Names.Length == count
+				&& (object.ReferenceEquals(entry.RawName, rawName) || string.Equals(entry.RawName, rawName, StringComparison.Ordinal)))
+			{
+				return entry;
+			}
+
+			return GetInListEntrySlow(rawName, count, slot);
+		}// GetInListEntry()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static InListEntry GetInListEntrySlow(string rawName, int count, int slot)
+		{
+			string sqlParamName = EnsureAtPrefix(rawName);
+			string expandedPrefix = sqlParamName + "$";
+			var names = new string[count];
+
+			string first = expandedPrefix + "1";
+			names[0] = first;
+
+			string csv;
+			if (count == 1)
+			{
+				csv = first;
+			}
+			else
+			{
+				var sb = StringBuilderCache.Acquire((expandedPrefix.Length + 4) * count).Append(first);
+				for (int i = 1; i < count; ++i)
+				{
+					string pName = expandedPrefix + Util.IntToString(i + 1);
+					names[i] = pName;
+					sb.Append(',').Append(pName);
+				}//for
+				csv = StringBuilderCache.GetStringAndRelease(sb);
+			}
+
+			var entry = new InListEntry(rawName, sqlParamName, names, csv);
+			Volatile.Write(ref s_inListCache[slot], entry);
+			return entry;
+		}// GetInListEntrySlow()
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static string[] PrepareParamNames(string name, int count, out InListEntry entry, out string sqlParamName, out string expandedPrefix)
+		{
+			if (count > 0 && count <= IN_LIST_MAX_CACHED_COUNT)
+			{
+				entry = GetInListEntry(name, count);
+				sqlParamName = entry.SqlParamName;
+				expandedPrefix = null;
+				return entry.Names;
+			}
+
+			entry = null;
+			sqlParamName = EnsureAtPrefix(name);
+			expandedPrefix = count > 0 ? sqlParamName + "$" : null;
+			return null;
+		}// PrepareParamNames()
+
+		const int EXPANDED_SQL_CACHE_SIZE = 256; // power of 2
+		const int EXPANDED_SQL_MAX_TEMPLATE_LENGTH = 4096;
+		static readonly ExpandedSqlEntry[] s_expandedSqlCache = new ExpandedSqlEntry[EXPANDED_SQL_CACHE_SIZE];
+
+		sealed class ExpandedSqlEntry
+		{
+			public readonly string TemplateSql;
+			public readonly string SqlParamName;
+			public readonly int Count;
+			public readonly string ExpandedSql;
+
+			[MethodImpl(MethodImplOptions.AggressiveInlining)]
+			public ExpandedSqlEntry(string templateSql, string sqlParamName, int count, string expandedSql)
+			{
+				this.TemplateSql = templateSql;
+				this.SqlParamName = sqlParamName;
+				this.Count = count;
+				this.ExpandedSql = expandedSql;
+			}//ctor
+		}// class ExpandedSqlEntry
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static string ReplaceParameterNameCached(string sql, string sqlParamName, int count, string replacement)
+		{
+			if (string.IsNullOrEmpty(sql) || sql.Length > EXPANDED_SQL_MAX_TEMPLATE_LENGTH)
+			{
+				return ReplaceParameterName(sql, sqlParamName, replacement);
+			}
+
+			int slot = ((RuntimeHelpers.GetHashCode(sql) * 397) ^ (string.GetHashCode(sqlParamName, StringComparison.Ordinal) * 17) ^ count) & (EXPANDED_SQL_CACHE_SIZE - 1);
+			var entry = Volatile.Read(ref s_expandedSqlCache[slot]);
+			if (entry != null
+				&& entry.Count == count
+				&& object.ReferenceEquals(entry.TemplateSql, sql)
+				&& (object.ReferenceEquals(entry.SqlParamName, sqlParamName) || string.Equals(entry.SqlParamName, sqlParamName, StringComparison.Ordinal)))
+			{
+				return entry.ExpandedSql;
+			}
+
+			return ReplaceParameterNameCachedSlow(sql, sqlParamName, count, replacement, slot);
+		}// ReplaceParameterNameCached()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static string ReplaceParameterNameCachedSlow(string sql, string sqlParamName, int count, string replacement, int slot)
+		{
+			string expandedSql = ReplaceParameterName(sql, sqlParamName, replacement);
+			Volatile.Write(ref s_expandedSqlCache[slot], new ExpandedSqlEntry(sql, sqlParamName, count, expandedSql));
+			return expandedSql;
+		}// ReplaceParameterNameCachedSlow()
+		#endregion
+
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void ExpandEnumerableParameter(
 				ref string sql,
@@ -549,82 +689,92 @@ namespace SecurityDriven.TinyORM.Extensions
 				IEnumerable propValueEnumerable,
 				Type enumerableType)
 		{
-			string sqlParamName = (name.Length > 0 && name[0] == '@') ? name : "@" + name;
-			string expandedPrefix = sqlParamName + "$";
+			InListEntry inListEntry = null;
+			string sqlParamName;
+			string expandedPrefix;
 			int count = 0;
 			Type elementType = null;
 
 			if (propValueEnumerable is int[] intArray)
 			{
 				count = intArray.Length;
+				var names = PrepareParamNames(name, count, out inListEntry, out sqlParamName, out expandedPrefix);
 				for (int i = 0; i < count; ++i)
 				{
-					sqlParameterCollection.Add(new SqlParameter(expandedPrefix + Util.IntToString(i + 1), SqlDbType.Int) { Value = intArray[i] });
+					sqlParameterCollection.Add(new SqlParameter(names != null ? names[i] : expandedPrefix + Util.IntToString(i + 1), SqlDbType.Int) { Value = intArray[i] });
 				}//for
 			}
 			else if (propValueEnumerable is List<int> intList)
 			{
 				var span = CollectionsMarshal.AsSpan(intList);
 				count = span.Length;
+				var names = PrepareParamNames(name, count, out inListEntry, out sqlParamName, out expandedPrefix);
 				for (int i = 0; i < count; ++i)
 				{
-					sqlParameterCollection.Add(new SqlParameter(expandedPrefix + Util.IntToString(i + 1), SqlDbType.Int) { Value = span[i] });
+					sqlParameterCollection.Add(new SqlParameter(names != null ? names[i] : expandedPrefix + Util.IntToString(i + 1), SqlDbType.Int) { Value = span[i] });
 				}//for
 			}
 			else if (propValueEnumerable is long[] longArray)
 			{
 				count = longArray.Length;
+				var names = PrepareParamNames(name, count, out inListEntry, out sqlParamName, out expandedPrefix);
 				for (int i = 0; i < count; ++i)
 				{
-					sqlParameterCollection.Add(new SqlParameter(expandedPrefix + Util.IntToString(i + 1), SqlDbType.BigInt) { Value = longArray[i] });
+					sqlParameterCollection.Add(new SqlParameter(names != null ? names[i] : expandedPrefix + Util.IntToString(i + 1), SqlDbType.BigInt) { Value = longArray[i] });
 				}//for
 			}
 			else if (propValueEnumerable is List<long> longList)
 			{
 				var span = CollectionsMarshal.AsSpan(longList);
 				count = span.Length;
+				var names = PrepareParamNames(name, count, out inListEntry, out sqlParamName, out expandedPrefix);
 				for (int i = 0; i < count; ++i)
 				{
-					sqlParameterCollection.Add(new SqlParameter(expandedPrefix + Util.IntToString(i + 1), SqlDbType.BigInt) { Value = span[i] });
+					sqlParameterCollection.Add(new SqlParameter(names != null ? names[i] : expandedPrefix + Util.IntToString(i + 1), SqlDbType.BigInt) { Value = span[i] });
 				}//for
 			}
 			else if (propValueEnumerable is Guid[] guidArray)
 			{
 				count = guidArray.Length;
+				var names = PrepareParamNames(name, count, out inListEntry, out sqlParamName, out expandedPrefix);
 				for (int i = 0; i < count; ++i)
 				{
-					sqlParameterCollection.Add(new SqlParameter(expandedPrefix + Util.IntToString(i + 1), SqlDbType.UniqueIdentifier) { Value = guidArray[i] });
+					sqlParameterCollection.Add(new SqlParameter(names != null ? names[i] : expandedPrefix + Util.IntToString(i + 1), SqlDbType.UniqueIdentifier) { Value = guidArray[i] });
 				}//for
 			}
 			else if (propValueEnumerable is List<Guid> guidList)
 			{
 				var span = CollectionsMarshal.AsSpan(guidList);
 				count = span.Length;
+				var names = PrepareParamNames(name, count, out inListEntry, out sqlParamName, out expandedPrefix);
 				for (int i = 0; i < count; ++i)
 				{
-					sqlParameterCollection.Add(new SqlParameter(expandedPrefix + Util.IntToString(i + 1), SqlDbType.UniqueIdentifier) { Value = span[i] });
+					sqlParameterCollection.Add(new SqlParameter(names != null ? names[i] : expandedPrefix + Util.IntToString(i + 1), SqlDbType.UniqueIdentifier) { Value = span[i] });
 				}//for
 			}
 			else if (propValueEnumerable is string[] strArray)
 			{
 				count = strArray.Length;
+				var names = PrepareParamNames(name, count, out inListEntry, out sqlParamName, out expandedPrefix);
 				for (int i = 0; i < count; ++i)
 				{
-					AddStringParameter(sqlParameterCollection, expandedPrefix + Util.IntToString(i + 1), strArray[i]);
+					AddStringParameter(sqlParameterCollection, names != null ? names[i] : expandedPrefix + Util.IntToString(i + 1), strArray[i]);
 				}//for
 			}
 			else if (propValueEnumerable is List<string> strList)
 			{
 				var span = CollectionsMarshal.AsSpan(strList);
 				count = span.Length;
+				var names = PrepareParamNames(name, count, out inListEntry, out sqlParamName, out expandedPrefix);
 				for (int i = 0; i < count; ++i)
 				{
-					AddStringParameter(sqlParameterCollection, expandedPrefix + Util.IntToString(i + 1), span[i]);
+					AddStringParameter(sqlParameterCollection, names != null ? names[i] : expandedPrefix + Util.IntToString(i + 1), span[i]);
 				}//for
 			}
 			else if (propValueEnumerable is IList list)
 			{
 				count = list.Count;
+				var names = PrepareParamNames(name, count, out inListEntry, out sqlParamName, out expandedPrefix);
 				for (int i = 0; i < count; ++i)
 				{
 					object item = list[i];
@@ -632,11 +782,13 @@ namespace SecurityDriven.TinyORM.Extensions
 						? (elementType ??= GetEnumerableElementType(enumerableType, propValueEnumerable))
 						: null;
 
-					sqlParameterCollection.Add(GenerateParameter(expandedPrefix + Util.IntToString(i + 1), item, itemType));
+					sqlParameterCollection.Add(GenerateParameter(names != null ? names[i] : expandedPrefix + Util.IntToString(i + 1), item, itemType));
 				}//for
 			}
 			else
 			{
+				sqlParamName = EnsureAtPrefix(name);
+				expandedPrefix = sqlParamName + "$";
 				foreach (var item in propValueEnumerable)
 				{
 					++count;
@@ -648,8 +800,23 @@ namespace SecurityDriven.TinyORM.Extensions
 				}//foreach
 			}
 
-			string paramListString = count == 0 ? "SELECT TOP 0 0" : GetParamString(count, expandedPrefix);
-			sql = ReplaceParameterName(sql, sqlParamName, paramListString);
+			if (count == 0)
+			{
+				sql = ReplaceParameterNameCached(sql, sqlParamName, count: 0, replacement: "SELECT TOP 0 0");
+			}
+			else if (inListEntry != null)
+			{
+				sql = ReplaceParameterNameCached(sql, sqlParamName, count, inListEntry.Csv);
+			}
+			else if (count <= IN_LIST_MAX_CACHED_COUNT)
+			{
+				var cached = GetInListEntry(name, count);
+				sql = ReplaceParameterNameCached(sql, cached.SqlParamName, count, cached.Csv);
+			}
+			else
+			{
+				sql = ReplaceParameterName(sql, sqlParamName, GetParamString(count, expandedPrefix));
+			}
 		}// ExpandEnumerableParameter()
 
 		static Type GetEnumerableElementType(Type declaredType, IEnumerable instance)
@@ -681,33 +848,53 @@ namespace SecurityDriven.TinyORM.Extensions
 
 			ReadOnlySpan<char> sqlSpan = sql.AsSpan();
 			ReadOnlySpan<char> paramSpan = paramName.AsSpan();
-			int idx = sqlSpan.IndexOf(paramSpan, StringComparison.OrdinalIgnoreCase);
-			if (idx < 0) return sql;
+
+			int searchStart = 0;
+			int searchEnd = sqlSpan.Length;
+			if (sqlSpan.Length >= CMD_HEADER.Length + CMD_FOOTER.Length
+				&& sqlSpan.StartsWith(CMD_HEADER, StringComparison.Ordinal)
+				&& sqlSpan.EndsWith(CMD_FOOTER, StringComparison.Ordinal))
+			{
+				searchStart = CMD_HEADER.Length;
+				searchEnd = sqlSpan.Length - CMD_FOOTER.Length;
+			}
+			else if (sqlSpan.Length >= CMD_HEADER_QUERYBATCH.Length + CMD_FOOTER.Length
+				&& sqlSpan.StartsWith(CMD_HEADER_QUERYBATCH, StringComparison.Ordinal)
+				&& sqlSpan.EndsWith(CMD_FOOTER, StringComparison.Ordinal))
+			{
+				searchStart = CMD_HEADER_QUERYBATCH.Length;
+				searchEnd = sqlSpan.Length - CMD_FOOTER.Length;
+			}
+
+			ReadOnlySpan<char> searchSlice = sqlSpan.Slice(searchStart, searchEnd - searchStart);
+			int relIdx = searchSlice.IndexOf(paramSpan, StringComparison.OrdinalIgnoreCase);
+			if (relIdx < 0) return sql;
 
 			System.Text.StringBuilder sb = null;
 			int lastPos = 0;
 			int paramLen = paramSpan.Length;
-			int sqlLen = sqlSpan.Length;
+			int sliceLen = searchSlice.Length;
 
-			while (idx >= 0)
+			while (relIdx >= 0)
 			{
-				int end = idx + paramLen;
-				bool validStart = (idx == 0) || !IsSqlIdentifierChar(sqlSpan[idx - 1]);
-				bool validEnd = (end == sqlLen) || !IsSqlIdentifierChar(sqlSpan[end]);
+				int relEnd = relIdx + paramLen;
+				bool validStart = (relIdx == 0) || !IsSqlIdentifierChar(searchSlice[relIdx - 1]);
+				bool validEnd = (relEnd == sliceLen) || !IsSqlIdentifierChar(searchSlice[relEnd]);
 
 				if (validStart && validEnd)
 				{
-					sb ??= StringBuilderCache.Acquire(sqlLen + Math.Max(0, replacement.Length - paramLen));
-					sb.Append(sqlSpan.Slice(lastPos, idx - lastPos)).Append(replacement);
-					lastPos = end;
-					int nextRel = sqlSpan.Slice(end).IndexOf(paramSpan, StringComparison.OrdinalIgnoreCase);
-					idx = nextRel >= 0 ? end + nextRel : -1;
+					int absIdx = searchStart + relIdx;
+					sb ??= StringBuilderCache.Acquire(sqlSpan.Length + Math.Max(0, replacement.Length - paramLen));
+					sb.Append(sqlSpan.Slice(lastPos, absIdx - lastPos)).Append(replacement);
+					lastPos = absIdx + paramLen;
+					int nextRel = searchSlice.Slice(relEnd).IndexOf(paramSpan, StringComparison.OrdinalIgnoreCase);
+					relIdx = nextRel >= 0 ? relEnd + nextRel : -1;
 				}
 				else
 				{
-					int searchStart = idx + 1;
-					int nextRel = sqlSpan.Slice(searchStart).IndexOf(paramSpan, StringComparison.OrdinalIgnoreCase);
-					idx = nextRel >= 0 ? searchStart + nextRel : -1;
+					int nextSearchStart = relIdx + 1;
+					int nextRel = searchSlice.Slice(nextSearchStart).IndexOf(paramSpan, StringComparison.OrdinalIgnoreCase);
+					relIdx = nextRel >= 0 ? nextSearchStart + nextRel : -1;
 				}
 			}//while
 
@@ -1061,11 +1248,16 @@ namespace SecurityDriven.TinyORM.Extensions
 		) where TParamType : class
 		{
 			ArgumentNullException.ThrowIfNull(sql);
-			string originalSql = sql;
-			var parameters = command.Parameters;
 
+			if (!sqlTextOnly)
+			{
+				sql = GetWrappedSql(sql, isBatch: false);
+			}
+
+			SqlParameterCollection parameters = null;
 			if (param != null)
 			{
+				parameters = command.Parameters;
 				if (param is Dictionary<string, (object, Type)> dictParam)
 				{
 					BindParametersFromDictionary(ref sql, parameters, dictParam);
@@ -1086,8 +1278,7 @@ namespace SecurityDriven.TinyORM.Extensions
 
 			if (!sqlTextOnly)
 			{
-				SetupMetaParameters(parameters, callerIdentity, MakeCodeTraceString(callerMemberName, callerFilePath, callerLineNumber));
-				sql = WrapSqlIfUnmodified(originalSql, sql, isBatch: false);
+				SetupMetaParameters(parameters ?? command.Parameters, callerIdentity, MakeCodeTraceString(callerMemberName, callerFilePath, callerLineNumber));
 			}
 
 			command.CommandText = sql;
@@ -1126,15 +1317,21 @@ namespace SecurityDriven.TinyORM.Extensions
 				return string.Concat(isBatch ? CMD_HEADER_QUERYBATCH : CMD_HEADER, effectiveSql, CMD_FOOTER);
 			}
 
-			int slot = (RuntimeHelpers.GetHashCode(effectiveSql) ^ (isBatch ? 1 : 0)) & (WRAPPED_SQL_CACHE_SIZE - 1);
+			return GetWrappedSql(effectiveSql, isBatch);
+		}// WrapSqlIfUnmodified()
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		internal static string GetWrappedSql(string sql, bool isBatch)
+		{
+			int slot = (RuntimeHelpers.GetHashCode(sql) ^ (isBatch ? 1 : 0)) & (WRAPPED_SQL_CACHE_SIZE - 1);
 			var entry = Volatile.Read(ref s_wrappedSqlCache[slot]);
-			if (entry != null && entry.IsBatch == isBatch && object.ReferenceEquals(entry.RawSql, effectiveSql))
+			if (entry != null && entry.IsBatch == isBatch && object.ReferenceEquals(entry.RawSql, sql))
 			{
 				return entry.WrappedSql;
 			}
 
-			return WrapSqlSlow(effectiveSql, isBatch, slot);
-		}// WrapSqlIfUnmodified()
+			return WrapSqlSlow(sql, isBatch, slot);
+		}// GetWrappedSql()
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static string WrapSqlSlow(string sql, bool isBatch, int slot)

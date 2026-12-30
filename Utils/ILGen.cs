@@ -111,11 +111,12 @@ namespace SecurityDriven.TinyORM.Utils
 		{
 			var dictLocal = il.DeclareLocal(ParamDictType);
 			LocalBuilder typedLocal = null;
+			bool isValueType = sourceType.IsValueType;
 			if (castArg0FromObject)
 			{
 				typedLocal = il.DeclareLocal(sourceType);
 				il.Emit(OpCodes.Ldarg_0);
-				il.Emit(OpCodes.Castclass, sourceType);
+				il.Emit(isValueType ? OpCodes.Unbox_Any : OpCodes.Castclass, sourceType);
 				il.Emit(OpCodes.Stloc, typedLocal);
 			}
 
@@ -139,7 +140,7 @@ namespace SecurityDriven.TinyORM.Utils
 				il.Emit(OpCodes.Ldloc, dictLocal);
 				il.Emit(OpCodes.Ldstr, key);
 				if (typedLocal != null)
-					il.Emit(OpCodes.Ldloc, typedLocal);
+					il.Emit(isValueType ? OpCodes.Ldloca : OpCodes.Ldloc, typedLocal);
 				else
 					il.Emit(OpCodes.Ldarg_0);
 				EmitInstanceCall(il, getMethod, targetKnownNonNull: true);

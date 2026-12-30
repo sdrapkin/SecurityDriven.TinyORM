@@ -18,6 +18,14 @@ namespace SecurityDriven.TinyORM
 
 		static readonly TransactionCompletedEventHandler OnTransactionCompletedAction = OnTransactionCompleted;
 
+		struct LastTransactionCache
+		{
+			public Transaction Transaction;
+			public ConnectionWrapperContainer Container;
+		}// struct LastTransactionCache
+
+		[ThreadStatic] static LastTransactionCache t_lastTransaction;
+
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public static ConnectionWrapper GetTransactionLinkedConnection(DbContext db)
 		{
@@ -31,48 +39,68 @@ namespace SecurityDriven.TinyORM
 		public static ConnectionWrapper GetTransactionLinkedConnection(DbContext db, Transaction currentTransaction)
 		{
 			string connectionString = db.connectionString;
+			ConnectionWrapperContainer connectionWrapperContainer;
 
 			// Lock-free fast path for both single-connection (common) and multi-connection transactions.
 			// Also avoids locking InternalTransaction via TransactionInformation.Status on cache hits.
-			if (transactionConnections.TryGetValue(currentTransaction, out var connectionWrapperContainer))
+			ref var last = ref t_lastTransaction;
+			if (object.ReferenceEquals(last.Transaction, currentTransaction))
 			{
-				var fastWrapper = Volatile.Read(ref connectionWrapperContainer.ConnectionWrapper);
-				if (fastWrapper != null)
+				connectionWrapperContainer = last.Container;
+			}
+			else if (transactionConnections.TryGetValue(currentTransaction, out connectionWrapperContainer))
+			{
+				last.Container = connectionWrapperContainer;
+				last.Transaction = currentTransaction;
+			}
+			else
+			{
+				return GetTransactionLinkedConnectionSlow(db, currentTransaction, connectionString, container: null);
+			}
+
+			var fastWrapper = Volatile.Read(ref connectionWrapperContainer.ConnectionWrapper);
+			if (fastWrapper != null)
+			{
+				string cachedConnectionString = connectionWrapperContainer.ConnectionString;
+				if (object.ReferenceEquals(cachedConnectionString, connectionString)
+					|| string.Equals(cachedConnectionString, connectionString, StringComparison.Ordinal))
 				{
-					string cachedConnectionString = connectionWrapperContainer.ConnectionString;
-					if (object.ReferenceEquals(cachedConnectionString, connectionString)
-						|| string.Equals(cachedConnectionString, connectionString, StringComparison.Ordinal))
+					if (fastWrapper.TryIncrementUseCount())
 					{
-						if (fastWrapper.TryIncrementUseCount())
-						{
-							return fastWrapper;
-						}
+						return fastWrapper;
 					}
-					else
+				}
+				else
+				{
+					var extraWrapper = TryGetExtraConnection(connectionWrapperContainer, connectionString);
+					if (extraWrapper != null)
 					{
-						var extraConnections = Volatile.Read(ref connectionWrapperContainer.ExtraConnections);
-						if (extraConnections != null)
-						{
-							for (int i = 0; i < extraConnections.Length; ++i)
-							{
-								ref readonly var entry = ref extraConnections[i];
-								if (object.ReferenceEquals(entry.ConnectionString, connectionString)
-									|| string.Equals(entry.ConnectionString, connectionString, StringComparison.Ordinal))
-								{
-									if (entry.Wrapper.TryIncrementUseCount())
-									{
-										return entry.Wrapper;
-									}
-									break;
-								}
-							}//for
-						}
+						return extraWrapper;
 					}
 				}
 			}
 
 			return GetTransactionLinkedConnectionSlow(db, currentTransaction, connectionString, connectionWrapperContainer);
 		}// GetTransactionLinkedConnection()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static ConnectionWrapper TryGetExtraConnection(ConnectionWrapperContainer container, string connectionString)
+		{
+			var extraConnections = Volatile.Read(ref container.ExtraConnections);
+			if (extraConnections == null) return null;
+
+			for (int i = 0; i < extraConnections.Length; ++i)
+			{
+				ref readonly var entry = ref extraConnections[i];
+				if (object.ReferenceEquals(entry.ConnectionString, connectionString)
+					|| string.Equals(entry.ConnectionString, connectionString, StringComparison.Ordinal))
+				{
+					return entry.Wrapper.TryIncrementUseCount() ? entry.Wrapper : null;
+				}
+			}//for
+
+			return null;
+		}// TryGetExtraConnection()
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static ConnectionWrapper GetTransactionLinkedConnectionSlow(
@@ -108,6 +136,11 @@ namespace SecurityDriven.TinyORM
 
 			if (isCompleted)
 			{
+				ref var last = ref t_lastTransaction;
+				if (object.ReferenceEquals(last.Transaction, currentTransaction))
+				{
+					last = default;
+				}
 				Throw_TransactionCompletedException(currentTransaction);
 			}
 
@@ -115,6 +148,10 @@ namespace SecurityDriven.TinyORM
 			{
 				SubscribeToTransactionCompleted(currentTransaction, container, wrappedConnection);
 			}
+
+			ref var cached = ref t_lastTransaction;
+			cached.Container = container;
+			cached.Transaction = currentTransaction;
 
 			return wrappedConnection;
 		}// GetTransactionLinkedConnectionSlow()
@@ -162,6 +199,11 @@ namespace SecurityDriven.TinyORM
 
 			if (isCompleted)
 			{
+				ref var last = ref t_lastTransaction;
+				if (object.ReferenceEquals(last.Transaction, currentTransaction))
+				{
+					last = default;
+				}
 				Throw_TransactionCompletedException(currentTransaction);
 			}
 
@@ -169,6 +211,10 @@ namespace SecurityDriven.TinyORM
 			{
 				SubscribeToTransactionCompleted(currentTransaction, container, callerOwnedRef: null);
 			}
+
+			ref var cached = ref t_lastTransaction;
+			cached.Container = container;
+			cached.Transaction = currentTransaction;
 		}// AttachExternalConnection()
 
 		static ConnectionWrapperContainer GetOrCreateContainer(Transaction currentTransaction)
@@ -289,6 +335,12 @@ namespace SecurityDriven.TinyORM
 		internal static void CleanupTransaction(Transaction transaction)
 		{
 			if (transaction == null) return;
+
+			ref var last = ref t_lastTransaction;
+			if (object.ReferenceEquals(last.Transaction, transaction))
+			{
+				last = default;
+			}
 
 			if (transactionConnections.TryRemove(transaction, out var connectionWrapperContainer))
 			{

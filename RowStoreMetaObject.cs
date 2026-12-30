@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Dynamic;
 using System.Linq.Expressions;
 using System.Reflection;
@@ -17,16 +18,33 @@ namespace SecurityDriven.TinyORM
 		public RowStoreMetaObject(Expression expression, BindingRestrictions restrictions) : base(expression, restrictions) { }
 		public RowStoreMetaObject(Expression expression, BindingRestrictions restrictions, object value) : base(expression, restrictions, value) { }
 
-		public sealed override DynamicMetaObject BindGetMember(GetMemberBinder binder)
+		ResultSetSchema TryGetInitialSchema()
 		{
-			var cache = new MemberCache(binder.Name);
+			if (this.HasValue && this.Value is RowStore rowStore)
+			{
+				var rowValues = rowStore.RowValues;
+				if (rowValues != null && rowValues.Length > 0)
+				{
+					return rowValues[rowValues.Length - 1] as ResultSetSchema;
+				}
+			}
+
+			return null;
+		}// TryGetInitialSchema()
+
+		DynamicMetaObject CreateGetMemberMetaObject(string memberName)
+		{
+			var cache = new MemberCache(memberName, TryGetInitialSchema());
 			return new DynamicMetaObject(
 				Expression.Call(
 					Expression.Constant(cache),
 					s_cacheGetValueMethod,
 					Expression.Convert(Expression, LimitType)),
 				BindingRestrictions.GetTypeRestriction(Expression, LimitType));
-		}// BindGetMember()
+		}// CreateGetMemberMetaObject()
+
+		public sealed override DynamicMetaObject BindGetMember(GetMemberBinder binder) =>
+			CreateGetMemberMetaObject(binder.Name);
 
 		// Supports both C# method calls on dynamic RowStore and VB late-bound property access
 		public sealed override DynamicMetaObject BindInvokeMember(InvokeMemberBinder binder, DynamicMetaObject[] args)
@@ -36,20 +54,13 @@ namespace SecurityDriven.TinyORM
 				return binder.FallbackInvokeMember(this, args);
 			}
 
-			var cache = new MemberCache(binder.Name);
-			var getMemberFallback = new DynamicMetaObject(
-				Expression.Call(
-					Expression.Constant(cache),
-					s_cacheGetValueMethod,
-					Expression.Convert(Expression, LimitType)),
-				BindingRestrictions.GetTypeRestriction(Expression, LimitType));
-
+			var getMemberFallback = CreateGetMemberMetaObject(binder.Name);
 			return binder.FallbackInvokeMember(this, args, getMemberFallback);
 		}// BindInvokeMember()
 
 		public sealed override DynamicMetaObject BindSetMember(SetMemberBinder binder, DynamicMetaObject value)
 		{
-			var cache = new MemberCache(binder.Name);
+			var cache = new MemberCache(binder.Name, TryGetInitialSchema());
 			var valueExpression = value.Expression.Type == typeof(object)
 				? value.Expression
 				: Expression.Convert(value.Expression, typeof(object));
@@ -76,11 +87,11 @@ namespace SecurityDriven.TinyORM
 		#region MemberCache
 		sealed class SchemaEntry
 		{
-			public readonly ResultSetSchema Schema;
+			public readonly object Schema;
 			public readonly int Index;
 
 			[MethodImpl(MethodImplOptions.AggressiveInlining)]
-			public SchemaEntry(ResultSetSchema schema, int index)
+			public SchemaEntry(object schema, int index)
 			{
 				this.Schema = schema;
 				this.Index = index;
@@ -89,52 +100,72 @@ namespace SecurityDriven.TinyORM
 
 		sealed class MemberCache
 		{
+			static readonly SchemaEntry s_emptyEntry = new(new object(), -1);
+
 			readonly string columnName;
 			ResultSetSchema seenSchema;
 			SchemaEntry cachedEntry;
 
-			public MemberCache(string columnName)
+			public MemberCache(string columnName, ResultSetSchema initialSchema)
 			{
 				this.columnName = columnName;
+				if (initialSchema != null)
+				{
+					int index = initialSchema.FieldMap.TryGetValue(columnName, out int foundIndex) ? foundIndex : -1;
+					this.cachedEntry = new SchemaEntry(initialSchema, index);
+				}
+				else
+				{
+					this.cachedEntry = s_emptyEntry;
+				}
 			}//ctor
 
 			[MethodImpl(MethodImplOptions.AggressiveInlining)]
 			public object GetValue(RowStore rowStore)
 			{
 				var rowValues = rowStore.RowValues;
-				var schema = (ResultSetSchema)rowValues[rowValues.Length - 1];
+				int fieldCount = rowValues.Length - 1;
+				object schemaObj = rowValues[fieldCount];
 				var entry = Volatile.Read(ref this.cachedEntry);
 
-				int index = (entry != null && object.ReferenceEquals(entry.Schema, schema))
+				int index = object.ReferenceEquals(entry.Schema, schemaObj)
 					? entry.Index
-					: ResolveIndex(schema);
+					: ResolveIndex(schemaObj);
 
-				if (index < 0) return RowStore.NotFound;
+				if ((uint)index < (uint)fieldCount)
+				{
+					var result = rowValues[index];
+					return object.ReferenceEquals(result, DBNull.Value) ? null : result;
+				}
 
-				var result = rowValues[index];
-				return object.ReferenceEquals(result, DBNull.Value) ? null : result;
+				return RowStore.NotFound;
 			}// GetValue()
 
 			[MethodImpl(MethodImplOptions.AggressiveInlining)]
 			public object SetValue(RowStore rowStore, object value)
 			{
 				var rowValues = rowStore.RowValues;
-				var schema = (ResultSetSchema)rowValues[rowValues.Length - 1];
+				int fieldCount = rowValues.Length - 1;
+				object schemaObj = rowValues[fieldCount];
 				var entry = Volatile.Read(ref this.cachedEntry);
 
-				int index = (entry != null && object.ReferenceEquals(entry.Schema, schema))
+				int index = object.ReferenceEquals(entry.Schema, schemaObj)
 					? entry.Index
-					: ResolveIndex(schema);
+					: ResolveIndex(schemaObj);
 
-				if (index < 0) ThrowColumnNotFoundException(this.columnName);
+				if ((uint)index < (uint)fieldCount)
+				{
+					rowValues[index] = value ?? DBNull.Value;
+					return value;
+				}
 
-				rowValues[index] = value ?? DBNull.Value;
-				return value;
+				return ThrowColumnNotFoundException(this.columnName);
 			}// SetValue()
 
 			[MethodImpl(MethodImplOptions.NoInlining)]
-			int ResolveIndex(ResultSetSchema schema)
+			int ResolveIndex(object schemaObj)
 			{
+				var schema = (ResultSetSchema)schemaObj;
 				int index = schema.FieldMap.TryGetValue(this.columnName, out int foundIndex) ? foundIndex : -1;
 
 				if (object.ReferenceEquals(this.seenSchema, schema))
@@ -149,8 +180,9 @@ namespace SecurityDriven.TinyORM
 				return index;
 			}// ResolveIndex()
 
+			[DoesNotReturn]
 			[MethodImpl(MethodImplOptions.NoInlining)]
-			static void ThrowColumnNotFoundException(string arg) => throw new ArgumentException("\"" + arg + "\" column is not found.");
+			static object ThrowColumnNotFoundException(string arg) => throw new ArgumentException("\"" + arg + "\" column is not found.");
 		}// class MemberCache
 		#endregion
 	}// class RowStoreMetaObject

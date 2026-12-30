@@ -128,17 +128,19 @@ namespace SecurityDriven.TinyORM
 				object schemaObj = rowValues[fieldCount];
 				var entry = Volatile.Read(ref this.cachedEntry);
 
-				int index = object.ReferenceEquals(entry.Schema, schemaObj)
-					? entry.Index
-					: ResolveIndex(schemaObj);
-
-				if ((uint)index < (uint)fieldCount)
+				if (object.ReferenceEquals(entry.Schema, schemaObj))
 				{
-					var result = rowValues[index];
-					return object.ReferenceEquals(result, DBNull.Value) ? null : result;
+					int index = entry.Index;
+					if ((uint)index < (uint)fieldCount)
+					{
+						var result = rowValues[index];
+						return object.ReferenceEquals(result, DBNull.Value) ? null : result;
+					}
+
+					return RowStore.NotFound;
 				}
 
-				return RowStore.NotFound;
+				return GetValueSlow(rowValues, schemaObj);
 			}// GetValue()
 
 			[MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -149,18 +151,46 @@ namespace SecurityDriven.TinyORM
 				object schemaObj = rowValues[fieldCount];
 				var entry = Volatile.Read(ref this.cachedEntry);
 
-				int index = object.ReferenceEquals(entry.Schema, schemaObj)
-					? entry.Index
-					: ResolveIndex(schemaObj);
+				if (object.ReferenceEquals(entry.Schema, schemaObj))
+				{
+					int index = entry.Index;
+					if ((uint)index < (uint)fieldCount)
+					{
+						rowValues[index] = value ?? DBNull.Value;
+						return value;
+					}
 
-				if ((uint)index < (uint)fieldCount)
+					return ThrowColumnNotFoundException(this.columnName);
+				}
+
+				return SetValueSlow(rowValues, schemaObj, value);
+			}// SetValue()
+
+			[MethodImpl(MethodImplOptions.NoInlining)]
+			object GetValueSlow(object[] rowValues, object schemaObj)
+			{
+				int index = ResolveIndex(schemaObj);
+				if ((uint)index < (uint)(rowValues.Length - 1))
+				{
+					var result = rowValues[index];
+					return object.ReferenceEquals(result, DBNull.Value) ? null : result;
+				}
+
+				return RowStore.NotFound;
+			}// GetValueSlow()
+
+			[MethodImpl(MethodImplOptions.NoInlining)]
+			object SetValueSlow(object[] rowValues, object schemaObj, object value)
+			{
+				int index = ResolveIndex(schemaObj);
+				if ((uint)index < (uint)(rowValues.Length - 1))
 				{
 					rowValues[index] = value ?? DBNull.Value;
 					return value;
 				}
 
 				return ThrowColumnNotFoundException(this.columnName);
-			}// SetValue()
+			}// SetValueSlow()
 
 			[MethodImpl(MethodImplOptions.NoInlining)]
 			int ResolveIndex(object schemaObj)

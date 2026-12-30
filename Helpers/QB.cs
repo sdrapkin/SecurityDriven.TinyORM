@@ -1,6 +1,8 @@
 ﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Numerics;
+using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -84,16 +86,7 @@ namespace SecurityDriven.TinyORM.Helpers
 			}
 
 			sb.Append(") VALUES (");
-			bool first = true;
-			for (int i = 0; i < propCount; ++i)
-			{
-				bool included = (includedFlags == null) ? ((includedMask & (1UL << i)) != 0) : includedFlags[i];
-				if (!included) continue;
-
-				if (!first) sb.Append(',');
-				first = false;
-				sb.Append(props[i].ParamName);
-			}//for
+			AppendMaskedParamNames(sb, props, includedMask, includedFlags);
 			sb.Append(')');
 
 			return QueryInfo.Create(sql: StringBuilderCache.GetStringAndRelease(sb), parameterMap: dictNew);
@@ -298,22 +291,13 @@ namespace SecurityDriven.TinyORM.Helpers
 			return QueryInfo.Create(sql: string.Concat("DELETE FROM ", tableName, " WHERE ", whereSql));
 		}// Delete()
 
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public static QueryInfo Delete<TParamType>(string tableName = null, string whereSql = null, TParamType whereParam = null) where TParamType : class
 		{
 			if (string.IsNullOrEmpty(tableName)) ThrowArgumentNullException(nameof(tableName));
 			if (string.IsNullOrEmpty(whereSql)) ThrowArgumentNullException(nameof(whereSql));
 
-			string sql = string.Concat("DELETE FROM ", tableName, " WHERE ", whereSql);
-			if (whereParam == null)
-			{
-				return QueryInfo.Create(sql: sql);
-			}
-
-			var whereParamMap = whereParam is Dictionary<string, (object, Type)> existingDict
-				? existingDict
-				: ReflectionHelper_Shared.ObjectToDictionary_Parameterized<TParamType>(whereParam);
-
-			return QueryInfo.Create(sql: sql, parameterMap: whereParamMap);
+			return QueryInfo.Create(sql: string.Concat("DELETE FROM ", tableName, " WHERE ", whereSql), param: whereParam);
 		}// Delete<TParamType>()
 		#endregion
 
@@ -441,28 +425,9 @@ namespace SecurityDriven.TinyORM.Helpers
 			}
 			else
 			{
-				bool first = true;
-				for (int i = 0; i < propCount; ++i)
-				{
-					bool include = (insertFlags == null) ? ((insertMask & (1UL << i)) != 0) : insertFlags[i];
-					if (!include) continue;
-
-					if (!first) sb.Append(',');
-					first = false;
-					sb.Append(props[i].BracketedName);
-				}//for
-
+				AppendMaskedBracketedNames(sb, props, insertMask, insertFlags);
 				sb.Append(") VALUES (");
-				first = true;
-				for (int i = 0; i < propCount; ++i)
-				{
-					bool include = (insertFlags == null) ? ((insertMask & (1UL << i)) != 0) : insertFlags[i];
-					if (!include) continue;
-
-					if (!first) sb.Append(',');
-					first = false;
-					sb.Append(props[i].ParamName);
-				}//for
+				AppendMaskedParamNames(sb, props, insertMask, insertFlags);
 			}
 
 			if (updateColumnCount > 0)
@@ -474,16 +439,7 @@ namespace SecurityDriven.TinyORM.Helpers
 				}
 				else
 				{
-					bool first = true;
-					for (int i = 0; i < propCount; ++i)
-					{
-						bool include = (updateFlags == null) ? ((updateMask & (1UL << i)) != 0) : updateFlags[i];
-						if (!include) continue;
-
-						if (!first) sb.Append(',');
-						first = false;
-						sb.Append(props[i].SetAssignment);
-					}//for
+					AppendMaskedSetAssignments(sb, props, updateMask, updateFlags);
 				}
 			}
 			else
@@ -493,54 +449,223 @@ namespace SecurityDriven.TinyORM.Helpers
 
 			return QueryInfo.Create(sql: StringBuilderCache.GetStringAndRelease(sb), parameterMap: dictParams);
 		}// UpsertFiltered<T>()
+
+		static void AppendMaskedBracketedNames<T>(StringBuilder sb, QBProperty<T>[] props, ulong mask, bool[] flags) where T : class
+		{
+			if (flags == null)
+			{
+				int idx = BitOperations.TrailingZeroCount(mask);
+				sb.Append(props[idx].BracketedName);
+				mask &= mask - 1;
+				while (mask != 0)
+				{
+					idx = BitOperations.TrailingZeroCount(mask);
+					sb.Append(',').Append(props[idx].BracketedName);
+					mask &= mask - 1;
+				}//while
+				return;
+			}
+
+			bool first = true;
+			for (int i = 0; i < props.Length; ++i)
+			{
+				if (!flags[i]) continue;
+				if (!first) sb.Append(',');
+				first = false;
+				sb.Append(props[i].BracketedName);
+			}//for
+		}// AppendMaskedBracketedNames<T>()
+
+		static void AppendMaskedParamNames<T>(StringBuilder sb, QBProperty<T>[] props, ulong mask, bool[] flags) where T : class
+		{
+			if (flags == null)
+			{
+				int idx = BitOperations.TrailingZeroCount(mask);
+				sb.Append(props[idx].ParamName);
+				mask &= mask - 1;
+				while (mask != 0)
+				{
+					idx = BitOperations.TrailingZeroCount(mask);
+					sb.Append(',').Append(props[idx].ParamName);
+					mask &= mask - 1;
+				}//while
+				return;
+			}
+
+			bool first = true;
+			for (int i = 0; i < props.Length; ++i)
+			{
+				if (!flags[i]) continue;
+				if (!first) sb.Append(',');
+				first = false;
+				sb.Append(props[i].ParamName);
+			}//for
+		}// AppendMaskedParamNames<T>()
+
+		static void AppendMaskedSetAssignments<T>(StringBuilder sb, QBProperty<T>[] props, ulong mask, bool[] flags) where T : class
+		{
+			if (flags == null)
+			{
+				int idx = BitOperations.TrailingZeroCount(mask);
+				sb.Append(props[idx].SetAssignment);
+				mask &= mask - 1;
+				while (mask != 0)
+				{
+					idx = BitOperations.TrailingZeroCount(mask);
+					sb.Append(',').Append(props[idx].SetAssignment);
+					mask &= mask - 1;
+				}//while
+				return;
+			}
+
+			bool first = true;
+			for (int i = 0; i < props.Length; ++i)
+			{
+				if (!flags[i]) continue;
+				if (!first) sb.Append(',');
+				first = false;
+				sb.Append(props[i].SetAssignment);
+			}//for
+		}// AppendMaskedSetAssignments<T>()
 		#endregion
 
 		#region WhereParam helpers
-		static readonly ConcurrentDictionary<Type, PropertyGetter<object>[]> s_runtimeParamGetters = new(Util.FastTypeComparer.Instance);
-		static readonly Func<Type, PropertyGetter<object>[]> s_createRuntimeParamGetters =
-		   static t => ReflectionHelper_Shared.GetPropertyGetterArray<object>(t, ReflectionHelper_Shared.PARAM_PREFIX);
+		sealed class RuntimeWhereParamPlan
+		{
+			public readonly Type RuntimeType;
+			public readonly int Count;
+			public readonly Action<Dictionary<string, (object, Type)>, object> AddTo;
+
+			public RuntimeWhereParamPlan(Type runtimeType)
+			{
+				this.RuntimeType = runtimeType;
+				var props = ReflectionHelper_Shared.GetDistinctProperties(runtimeType, forSetter: false);
+				this.Count = props.Length;
+				this.AddTo = props.Length == 0
+					? static (_, _) => { }
+				: EmitAddWhereParameters<object>(runtimeType, props, castArg1FromObject: true);
+			}//ctor
+		}// class RuntimeWhereParamPlan
+
+		static readonly ConcurrentDictionary<Type, RuntimeWhereParamPlan> s_runtimeWhereParamPlans = new(Util.FastTypeComparer.Instance);
+		static readonly Func<Type, RuntimeWhereParamPlan> s_createRuntimeWhereParamPlan = static t => new RuntimeWhereParamPlan(t);
+
+		[ThreadStatic] static RuntimeWhereParamPlan t_lastRuntimeWhereParamPlan;
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static RuntimeWhereParamPlan GetRuntimeWhereParamPlan(Type runtimeType)
+		{
+			var last = t_lastRuntimeWhereParamPlan;
+			if (last != null && object.ReferenceEquals(last.RuntimeType, runtimeType))
+			{
+				return last;
+			}
+
+			return GetRuntimeWhereParamPlanSlow(runtimeType);
+		}// GetRuntimeWhereParamPlan()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static RuntimeWhereParamPlan GetRuntimeWhereParamPlanSlow(Type runtimeType)
+		{
+			if (!s_runtimeWhereParamPlans.TryGetValue(runtimeType, out var plan))
+			{
+				plan = s_runtimeWhereParamPlans.GetOrAdd(runtimeType, s_createRuntimeWhereParamPlan);
+			}
+
+			t_lastRuntimeWhereParamPlan = plan;
+			return plan;
+		}// GetRuntimeWhereParamPlanSlow()
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		static int GetWhereParamCount<TParamType>(TParamType whereParam) where TParamType : class
 		{
 			if (whereParam == null) return 0;
 			if (whereParam is Dictionary<string, (object, Type)> dict) return dict.Count;
-			if (typeof(TParamType).IsSealed || (typeof(TParamType) != ILGen.ObjectType && object.ReferenceEquals(whereParam.GetType(), typeof(TParamType))))
+			if (typeof(TParamType) != typeof(object) && whereParam.GetType() == typeof(TParamType))
 			{
-				return ParamGetterPlan<TParamType>.Getters.Length;
+				return WhereParamPlan<TParamType>.Count;
 			}
-			return s_runtimeParamGetters.GetOrAdd(whereParam.GetType(), s_createRuntimeParamGetters).Length;
+			return GetRuntimeWhereParamPlan(whereParam.GetType()).Count;
 		}// GetWhereParamCount<TParamType>()
 
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		static void AddWhereParameters<TParamType>(Dictionary<string, (object, Type)> target, TParamType whereParam) where TParamType : class
 		{
 			if (whereParam is Dictionary<string, (object, Type)> whereDict)
 			{
-				foreach (var kvp in whereDict)
-				{
-					target.Add(kvp.Key, kvp.Value);
-				}//foreach
+				AddDictionaryWhereParameters(target, whereDict);
 				return;
 			}
 
-			if (typeof(TParamType).IsSealed || (typeof(TParamType) != ILGen.ObjectType && object.ReferenceEquals(whereParam.GetType(), typeof(TParamType))))
+			if (typeof(TParamType) != typeof(object) && whereParam.GetType() == typeof(TParamType))
 			{
-				var getters = ParamGetterPlan<TParamType>.Getters;
-				for (int i = 0; i < getters.Length; ++i)
-				{
-					ref readonly var g = ref getters[i];
-					target.Add(g.Name, (g.Getter(whereParam), g.PropertyType));
-				}//for
+				WhereParamPlan<TParamType>.AddTo(target, whereParam);
 				return;
 			}
 
-			var runtimeGetters = s_runtimeParamGetters.GetOrAdd(whereParam.GetType(), s_createRuntimeParamGetters);
-			for (int i = 0; i < runtimeGetters.Length; ++i)
-			{
-				ref readonly var g = ref runtimeGetters[i];
-				target.Add(g.Name, (g.Getter(whereParam), g.PropertyType));
-			}//for
+			GetRuntimeWhereParamPlan(whereParam.GetType()).AddTo(target, whereParam);
 		}// AddWhereParameters<TParamType>()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static void AddDictionaryWhereParameters(Dictionary<string, (object, Type)> target, Dictionary<string, (object, Type)> whereDict)
+		{
+			foreach (var kvp in whereDict)
+			{
+				target.Add(kvp.Key, kvp.Value);
+			}//foreach
+		}// AddDictionaryWhereParameters()
+
+		static Action<Dictionary<string, (object, Type)>, TObj> EmitAddWhereParameters<TObj>(
+			Type runtimeType,
+			PropertyInfo[] props,
+			bool castArg1FromObject) where TObj : class
+		{
+			var dm = new DynamicMethod(
+				name: "TinyORM_QBWhere_" + runtimeType.Name,
+				returnType: typeof(void),
+				parameterTypes: [ILGen.ParamDictType, typeof(TObj)],
+				m: typeof(QB).Module,
+				skipVisibility: true);
+
+			var il = dm.GetILGenerator();
+			bool isValueType = runtimeType.IsValueType;
+
+			if (castArg1FromObject)
+			{
+				il.DeclareLocal(runtimeType); // local 0
+				il.Emit(OpCodes.Ldarg_1);
+				il.Emit(isValueType ? OpCodes.Unbox_Any : OpCodes.Castclass, runtimeType);
+				il.Emit(OpCodes.Stloc_0);
+			}
+
+			for (int i = 0; i < props.Length; ++i)
+			{
+				var p = props[i];
+				var getMethod = p.GetGetMethod(nonPublic: true);
+				string key = ReflectionHelper_Shared.PARAM_PREFIX + p.Name;
+
+				il.Emit(OpCodes.Ldarg_0);
+				il.Emit(OpCodes.Ldstr, key);
+				if (castArg1FromObject)
+				{
+					if (isValueType) il.Emit(OpCodes.Ldloca_S, (byte)0);
+					else il.Emit(OpCodes.Ldloc_0);
+				}
+				else
+				{
+					il.Emit(OpCodes.Ldarg_1);
+				}
+				ILGen.EmitInstanceCall(il, getMethod, targetKnownNonNull: true);
+				if (p.PropertyType.IsValueType) il.Emit(OpCodes.Box, p.PropertyType);
+				il.Emit(OpCodes.Ldtoken, p.PropertyType);
+				il.Emit(OpCodes.Call, ILGen.GetTypeFromHandleMethod);
+				il.Emit(OpCodes.Newobj, ILGen.ValueTupleObjectTypeCtor);
+				ILGen.EmitInstanceCall(il, ILGen.ParamDictAddMethod, targetKnownNonNull: true);
+			}//for
+
+			il.Emit(OpCodes.Ret);
+			return dm.CreateDelegate<Action<Dictionary<string, (object, Type)>, TObj>>();
+		}// EmitAddWhereParameters<TObj>()
 		#endregion
 
 		#region Throw helpers
@@ -564,17 +689,27 @@ namespace SecurityDriven.TinyORM.Helpers
 			throw new ArgumentException($"Type [{type}] has no readable properties.");
 		#endregion
 
-		#region Per-type caches (TypeSqlName, QBPlan, QBPropertyPlan, ParamGetterPlan)
+		#region Per-type caches (TypeSqlName, QBPlan, QBPropertyPlan, WhereParamPlan)
 		static class TypeSqlName<T>
 		{
 			public static readonly string Value = typeof(T).Name.AsSqlName();
 		}// class TypeSqlName<T>
 
-		static class ParamGetterPlan<TParamType> where TParamType : class
+		static class WhereParamPlan<TParamType> where TParamType : class
 		{
-			public static readonly PropertyGetter<TParamType>[] Getters =
-				ReflectionHelper_Shared.GetPropertyGetterArray<TParamType>(typeof(TParamType), ReflectionHelper_Shared.PARAM_PREFIX);
-		}// class ParamGetterPlan<TParamType>
+			public static readonly int Count;
+			public static readonly Action<Dictionary<string, (object, Type)>, TParamType> AddTo;
+
+			static WhereParamPlan()
+			{
+				var type = typeof(TParamType);
+				var props = ReflectionHelper_Shared.GetDistinctProperties(type, forSetter: false);
+				Count = props.Length;
+				AddTo = props.Length == 0
+					? static (_, _) => { }
+				: EmitAddWhereParameters<TParamType>(type, props, castArg1FromObject: false);
+			}//cctor
+		}// class WhereParamPlan<TParamType>
 
 		readonly struct QBProperty<T> where T : class
 		{

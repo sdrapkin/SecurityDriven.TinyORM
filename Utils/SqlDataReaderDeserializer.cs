@@ -1,15 +1,16 @@
-﻿using System;
+﻿using Microsoft.Data.SqlClient;
+using Microsoft.Data.SqlTypes;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Data.SqlTypes;
+using System.Numerics;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
-using Microsoft.Data.SqlClient;
-using Microsoft.Data.SqlTypes;
 
 namespace SecurityDriven.TinyORM.Utils
 {
@@ -17,6 +18,8 @@ namespace SecurityDriven.TinyORM.Utils
 	{
 		const int MAX_LINEAR_ENTRIES = 8;
 		const int MAX_OVERFLOW_ENTRIES = 256;
+		const int MAX_NOTNULL_PLANS = 16;
+		internal const int ADAPTIVE_NOTNULL_THRESHOLD = 64;
 
 		static readonly Type s_sqlDataReaderType = typeof(SqlDataReader);
 		static readonly Type s_stringType = typeof(string);
@@ -54,6 +57,14 @@ namespace SecurityDriven.TinyORM.Utils
 		static readonly MethodInfo s_getSqlBytesMethod = GetReaderMethod(nameof(SqlDataReader.GetSqlBytes));
 		static readonly MethodInfo s_getSqlCharsMethod = GetReaderMethod(nameof(SqlDataReader.GetSqlChars));
 
+		static readonly SqlTypeReaderInfo s_sqlBooleanInfo = new(GetReaderMethod(nameof(SqlDataReader.GetSqlBoolean)), typeof(SqlBoolean));
+		static readonly SqlTypeReaderInfo s_sqlByteInfo = new(GetReaderMethod(nameof(SqlDataReader.GetSqlByte)), typeof(SqlByte));
+		static readonly SqlTypeReaderInfo s_sqlInt16Info = new(GetReaderMethod(nameof(SqlDataReader.GetSqlInt16)), typeof(SqlInt16));
+		static readonly SqlTypeReaderInfo s_sqlInt32Info = new(GetReaderMethod(nameof(SqlDataReader.GetSqlInt32)), typeof(SqlInt32));
+		static readonly SqlTypeReaderInfo s_sqlInt64Info = new(GetReaderMethod(nameof(SqlDataReader.GetSqlInt64)), typeof(SqlInt64));
+		static readonly SqlTypeReaderInfo s_sqlSingleInfo = new(GetReaderMethod(nameof(SqlDataReader.GetSqlSingle)), typeof(SqlSingle));
+		static readonly SqlTypeReaderInfo s_sqlDoubleInfo = new(GetReaderMethod(nameof(SqlDataReader.GetSqlDouble)), typeof(SqlDouble));
+
 		static readonly MethodInfo s_getFieldValueGenericMethod = s_sqlDataReaderType.GetMethod(
 			nameof(SqlDataReader.GetFieldValue),
 			genericParameterCount: 1,
@@ -77,6 +88,22 @@ namespace SecurityDriven.TinyORM.Utils
 		static readonly MethodInfo s_readCharMethod = typeof(SqlDataReaderDeserializer).GetMethod(nameof(ReadChar), BindingFlags.Static | BindingFlags.NonPublic);
 		static readonly MethodInfo s_readJsonDocumentFromStringMethod = typeof(SqlDataReaderDeserializer).GetMethod(nameof(ReadJsonDocumentFromString), BindingFlags.Static | BindingFlags.NonPublic);
 		static readonly MethodInfo s_readUtf8BytesFromStringMethod = typeof(SqlDataReaderDeserializer).GetMethod(nameof(ReadUtf8BytesFromString), BindingFlags.Static | BindingFlags.NonPublic);
+
+		sealed class SqlTypeReaderInfo
+		{
+			public readonly MethodInfo ReaderMethod;
+			public readonly Type SqlStructType;
+			public readonly MethodInfo IsNullGetter;
+			public readonly MethodInfo ValueGetter;
+
+			public SqlTypeReaderInfo(MethodInfo readerMethod, Type sqlStructType)
+			{
+				this.ReaderMethod = readerMethod;
+				this.SqlStructType = sqlStructType;
+				this.IsNullGetter = sqlStructType.GetProperty(nameof(SqlInt32.IsNull), BindingFlags.Instance | BindingFlags.Public).GetGetMethod();
+				this.ValueGetter = sqlStructType.GetProperty(nameof(SqlInt32.Value), BindingFlags.Instance | BindingFlags.Public).GetGetMethod();
+			}//ctor
+		}// class SqlTypeReaderInfo
 
 		static MethodInfo GetReaderMethod(string name) =>
 			s_sqlDataReaderType.GetMethod(name, BindingFlags.Instance | BindingFlags.Public, null, s_intParamTypes, null);
@@ -105,14 +132,18 @@ namespace SecurityDriven.TinyORM.Utils
 			public readonly string[] ColumnNames;
 			public readonly Type[] ColumnTypes;
 			public readonly string[] DataTypeNames;
+			public readonly ulong MappedColumnMask;
 			public readonly Func<SqlDataReader, T> CreateAndPopulate;
 			Action<SqlDataReader, T> populate;
+			NotNullPlan<T> firstNotNullPlan;
+			ConcurrentDictionary<ulong, NotNullPlan<T>> extraNotNullPlans;
 
-			public SchemaEntry(string[] columnNames, Type[] columnTypes, string[] dataTypeNames, Func<SqlDataReader, T> createAndPopulate)
+			public SchemaEntry(string[] columnNames, Type[] columnTypes, string[] dataTypeNames, ulong mappedColumnMask, Func<SqlDataReader, T> createAndPopulate)
 			{
 				this.ColumnNames = columnNames;
 				this.ColumnTypes = columnTypes;
 				this.DataTypeNames = dataTypeNames;
+				this.MappedColumnMask = mappedColumnMask;
 				this.CreateAndPopulate = createAndPopulate;
 			}//ctor
 
@@ -123,10 +154,107 @@ namespace SecurityDriven.TinyORM.Utils
 			[MethodImpl(MethodImplOptions.NoInlining)]
 			Action<SqlDataReader, T> GetOrCreatePopulator()
 			{
-				var created = EmitPopulator<T>(this.ColumnNames, this.ColumnTypes, this.DataTypeNames);
+				var created = EmitPopulator<T>(this.ColumnNames, this.ColumnTypes, this.DataTypeNames, notNullMask: 0);
 				return Interlocked.CompareExchange(ref this.populate, created, null) ?? created;
 			}// GetOrCreatePopulator()
+
+			[MethodImpl(MethodImplOptions.NoInlining)]
+			public Func<SqlDataReader, T> GetAdaptiveCreateAndPopulate(SqlDataReader reader)
+			{
+				ulong notNullMask = ComputeNotNullMask(reader, this.MappedColumnMask);
+				if (notNullMask == 0) return this.CreateAndPopulate;
+
+				var plan = GetOrCreateNotNullPlan(notNullMask);
+				return plan != null ? plan.CreateAndPopulate : this.CreateAndPopulate;
+			}// GetAdaptiveCreateAndPopulate()
+
+			[MethodImpl(MethodImplOptions.NoInlining)]
+			public Action<SqlDataReader, T> GetAdaptivePopulator(SqlDataReader reader)
+			{
+				ulong notNullMask = ComputeNotNullMask(reader, this.MappedColumnMask);
+				if (notNullMask == 0) return GetPopulator();
+
+				var plan = GetOrCreateNotNullPlan(notNullMask);
+				return plan != null ? plan.GetPopulator(this) : GetPopulator();
+			}// GetAdaptivePopulator()
+
+			NotNullPlan<T> GetOrCreateNotNullPlan(ulong notNullMask)
+			{
+				var first = Volatile.Read(ref this.firstNotNullPlan);
+				if (first != null && first.Mask == notNullMask) return first;
+
+				if (first == null)
+				{
+					var created = new NotNullPlan<T>(notNullMask, EmitCreateAndPopulate<T>(this.ColumnNames, this.ColumnTypes, this.DataTypeNames, notNullMask));
+					var existing = Interlocked.CompareExchange(ref this.firstNotNullPlan, created, null);
+					if (existing == null) return created;
+					if (existing.Mask == notNullMask) return existing;
+
+					return GetOrCreateExtraNotNullPlans().GetOrAdd(notNullMask, created);
+				}
+
+				var extra = GetOrCreateExtraNotNullPlans();
+				if (extra.TryGetValue(notNullMask, out var cached)) return cached;
+				if (extra.Count >= MAX_NOTNULL_PLANS) return null;
+
+				var plan = new NotNullPlan<T>(notNullMask, EmitCreateAndPopulate<T>(this.ColumnNames, this.ColumnTypes, this.DataTypeNames, notNullMask));
+				return extra.GetOrAdd(notNullMask, plan);
+			}// GetOrCreateNotNullPlan()
+
+			ConcurrentDictionary<ulong, NotNullPlan<T>> GetOrCreateExtraNotNullPlans()
+			{
+				var extra = Volatile.Read(ref this.extraNotNullPlans);
+				if (extra != null) return extra;
+
+				var created = new ConcurrentDictionary<ulong, NotNullPlan<T>>();
+				return Interlocked.CompareExchange(ref this.extraNotNullPlans, created, null) ?? created;
+			}// GetOrCreateExtraNotNullPlans()
+
+			static ulong ComputeNotNullMask(SqlDataReader reader, ulong mappedColumnMask)
+			{
+				if (mappedColumnMask == 0) return 0;
+
+				var schema = reader.GetColumnSchema();
+				int count = schema.Count;
+				ulong mask = 0;
+				ulong remaining = mappedColumnMask;
+				while (remaining != 0)
+				{
+					int i = BitOperations.TrailingZeroCount(remaining);
+					if (i >= count) break;
+					if (schema[i].AllowDBNull == false)
+					{
+						mask |= 1UL << i;
+					}
+					remaining &= remaining - 1;
+				}//while
+				return mask;
+			}// ComputeNotNullMask()
 		}// class SchemaEntry<T>
+
+		sealed class NotNullPlan<T> where T : class, new()
+		{
+			public readonly ulong Mask;
+			public readonly Func<SqlDataReader, T> CreateAndPopulate;
+			Action<SqlDataReader, T> populate;
+
+			public NotNullPlan(ulong mask, Func<SqlDataReader, T> createAndPopulate)
+			{
+				this.Mask = mask;
+				this.CreateAndPopulate = createAndPopulate;
+			}//ctor
+
+			[MethodImpl(MethodImplOptions.AggressiveInlining)]
+			public Action<SqlDataReader, T> GetPopulator(SchemaEntry<T> entry) =>
+				Volatile.Read(ref this.populate) ?? GetOrCreatePopulator(entry);
+
+			[MethodImpl(MethodImplOptions.NoInlining)]
+			Action<SqlDataReader, T> GetOrCreatePopulator(SchemaEntry<T> entry)
+			{
+				var created = EmitPopulator<T>(entry.ColumnNames, entry.ColumnTypes, entry.DataTypeNames, this.Mask);
+				return Interlocked.CompareExchange(ref this.populate, created, null) ?? created;
+			}// GetOrCreatePopulator()
+		}// class NotNullPlan<T>
 
 		#region Per-Type Schema Cache
 		static class TypeCache<T> where T : class, new()
@@ -134,9 +262,12 @@ namespace SecurityDriven.TinyORM.Utils
 			static readonly Lock s_syncLock = new();
 			static readonly Dictionary<string, PropertyInfo> s_settableProperties = BuildSettablePropertyMap(out s_hasDataTypeSensitiveProperty);
 			static readonly bool s_hasDataTypeSensitiveProperty;
+			public static readonly ConstructorInfo DefaultCtor =
+				typeof(T).GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
 
 			static SchemaEntry<T>[] s_linearEntries = Array.Empty<SchemaEntry<T>>();
 			static ConcurrentDictionary<SchemaKey, SchemaEntry<T>> s_overflow;
+			[ThreadStatic] static SchemaEntry<T> t_lastEntry;
 
 			static Dictionary<string, PropertyInfo> BuildSettablePropertyMap(out bool hasDataTypeSensitiveProperty)
 			{
@@ -166,28 +297,60 @@ namespace SecurityDriven.TinyORM.Utils
 			public static SchemaEntry<T> GetEntry(SqlDataReader reader)
 			{
 				int fieldCount = reader.FieldCount;
+				var last = t_lastEntry;
+				if (last != null && last.ColumnNames.Length == fieldCount && Matches(last, reader))
+				{
+					return last;
+				}
+
+				return GetEntrySlow(reader, fieldCount, last);
+			}// GetEntry()
+
+			[MethodImpl(MethodImplOptions.NoInlining)]
+			static SchemaEntry<T> GetEntrySlow(SqlDataReader reader, int fieldCount, SchemaEntry<T> last)
+			{
 				var entries = Volatile.Read(ref s_linearEntries);
 
 				for (int i = 0; i < entries.Length; ++i)
 				{
 					var entry = entries[i];
-					if (entry.ColumnNames.Length == fieldCount && Matches(entry, reader, fieldCount))
+					if (!object.ReferenceEquals(entry, last) && entry.ColumnNames.Length == fieldCount && Matches(entry, reader))
 					{
+						t_lastEntry = entry;
 						return entry;
 					}
 				}//for
 
-				return GetOrAddSlow(reader, fieldCount);
-			}// GetEntry()
+				var resolved = GetOrAddSlow(reader, fieldCount);
+				t_lastEntry = resolved;
+				return resolved;
+			}// GetEntrySlow()
 
 			[MethodImpl(MethodImplOptions.AggressiveInlining)]
-			static bool Matches(SchemaEntry<T> entry, SqlDataReader reader, int fieldCount)
+			static bool Matches(SchemaEntry<T> entry, SqlDataReader reader)
 			{
 				var names = entry.ColumnNames;
 				var types = entry.ColumnTypes;
-				var dataTypeNames = entry.DataTypeNames;
+				if (names.Length != types.Length) return false;
 
-				for (int i = 0; i < fieldCount; ++i)
+				var dataTypeNames = entry.DataTypeNames;
+				if (dataTypeNames == null)
+				{
+					for (int i = 0; i < names.Length; ++i)
+					{
+						if (!object.ReferenceEquals(types[i], reader.GetFieldType(i))) return false;
+
+						string colName = reader.GetName(i);
+						if (!object.ReferenceEquals(names[i], colName) && !string.Equals(names[i], colName, StringComparison.Ordinal))
+						{
+							return false;
+						}
+					}//for
+					return true;
+				}
+
+				if (dataTypeNames.Length != names.Length) return false;
+				for (int i = 0; i < names.Length; ++i)
 				{
 					if (!object.ReferenceEquals(types[i], reader.GetFieldType(i)))
 					{
@@ -200,16 +363,13 @@ namespace SecurityDriven.TinyORM.Utils
 						return false;
 					}
 
-					if (dataTypeNames != null)
+					string expectedDt = dataTypeNames[i];
+					if (expectedDt != null)
 					{
-						string expectedDt = dataTypeNames[i];
-						if (expectedDt != null)
+						string dtName = reader.GetDataTypeName(i);
+						if (!object.ReferenceEquals(expectedDt, dtName) && !string.Equals(expectedDt, dtName, StringComparison.OrdinalIgnoreCase))
 						{
-							string dtName = reader.GetDataTypeName(i);
-							if (!object.ReferenceEquals(expectedDt, dtName) && !string.Equals(expectedDt, dtName, StringComparison.OrdinalIgnoreCase))
-							{
-								return false;
-							}
+							return false;
 						}
 					}
 				}//for
@@ -276,8 +436,9 @@ namespace SecurityDriven.TinyORM.Utils
 						return existingOverflow;
 					}
 
-					var deserializer = EmitCreateAndPopulate<T>(names, types, dataTypeNames);
-					var created = new SchemaEntry<T>(names, types, dataTypeNames, deserializer);
+					ulong mappedColumnMask = ComputeMappedColumnMask(names);
+					var deserializer = EmitCreateAndPopulate<T>(names, types, dataTypeNames, notNullMask: 0);
+					var created = new SchemaEntry<T>(names, types, dataTypeNames, mappedColumnMask, deserializer);
 
 					if (entries.Length < MAX_LINEAR_ENTRIES)
 					{
@@ -299,6 +460,24 @@ namespace SecurityDriven.TinyORM.Utils
 					return created;
 				}//lock
 			}// GetOrAddSlow()
+
+			static ulong ComputeMappedColumnMask(string[] columnNames)
+			{
+				int limit = Math.Min(columnNames.Length, 64);
+				ulong mask = 0;
+				for (int i = 0; i < limit; ++i)
+				{
+					if (s_settableProperties.TryGetValue(columnNames[i], out var prop) && prop.GetSetMethod(nonPublic: true) != null)
+					{
+						var pt = prop.PropertyType;
+						if (!(pt.IsGenericType && pt.GetGenericTypeDefinition() == s_sqlVectorOpenType))
+						{
+							mask |= 1UL << i;
+						}
+					}
+				}//for
+				return mask;
+			}// ComputeMappedColumnMask()
 		}// class TypeCache<T>
 
 		readonly struct SchemaKey : IEquatable<SchemaKey>
@@ -342,10 +521,10 @@ namespace SecurityDriven.TinyORM.Utils
 		#endregion
 
 		#region IL Emission
-		static Func<SqlDataReader, T> EmitCreateAndPopulate<T>(string[] columnNames, Type[] columnTypes, string[] dataTypeNames) where T : class, new()
+		static Func<SqlDataReader, T> EmitCreateAndPopulate<T>(string[] columnNames, Type[] columnTypes, string[] dataTypeNames, ulong notNullMask) where T : class, new()
 		{
 			var targetType = typeof(T);
-			var ctor = targetType.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null)
+			var ctor = TypeCache<T>.DefaultCtor
 				?? throw new MissingMethodException(targetType.FullName, ".ctor");
 
 			var dm = new DynamicMethod(
@@ -361,7 +540,7 @@ namespace SecurityDriven.TinyORM.Utils
 			il.Emit(OpCodes.Newobj, ctor);
 			il.Emit(OpCodes.Stloc, entityLocal);
 
-			EmitPropertyAssignments<T>(il, entityLocal, columnNames, columnTypes, dataTypeNames);
+			EmitPropertyAssignments<T>(il, entityLocal, columnNames, columnTypes, dataTypeNames, notNullMask);
 
 			il.Emit(OpCodes.Ldloc, entityLocal);
 			il.Emit(OpCodes.Ret);
@@ -369,7 +548,7 @@ namespace SecurityDriven.TinyORM.Utils
 			return dm.CreateDelegate<Func<SqlDataReader, T>>();
 		}// EmitCreateAndPopulate<T>()
 
-		static Action<SqlDataReader, T> EmitPopulator<T>(string[] columnNames, Type[] columnTypes, string[] dataTypeNames) where T : class, new()
+		static Action<SqlDataReader, T> EmitPopulator<T>(string[] columnNames, Type[] columnTypes, string[] dataTypeNames, ulong notNullMask) where T : class, new()
 		{
 			var targetType = typeof(T);
 			var dm = new DynamicMethod(
@@ -380,18 +559,19 @@ namespace SecurityDriven.TinyORM.Utils
 				skipVisibility: true);
 
 			var il = dm.GetILGenerator();
-			EmitPropertyAssignments<T>(il, entityLocal: null, columnNames, columnTypes, dataTypeNames);
+			EmitPropertyAssignments<T>(il, entityLocal: null, columnNames, columnTypes, dataTypeNames, notNullMask);
 			il.Emit(OpCodes.Ret);
 
 			return dm.CreateDelegate<Action<SqlDataReader, T>>();
 		}// EmitPopulator<T>()
 
-		static void EmitPropertyAssignments<T>(ILGenerator il, LocalBuilder entityLocal, string[] columnNames, Type[] columnTypes, string[] dataTypeNames) where T : class, new()
+		static void EmitPropertyAssignments<T>(ILGenerator il, LocalBuilder entityLocal, string[] columnNames, Type[] columnTypes, string[] dataTypeNames, ulong notNullMask) where T : class, new()
 		{
 			var propertyMap = TypeCache<T>.SettableProperties;
 			if (columnNames.Length == 0 || propertyMap.Count == 0) return;
 
 			Dictionary<Type, LocalBuilder> defaultLocals = null;
+			Dictionary<Type, LocalBuilder> sqlLocals = null;
 
 			for (int ordinal = 0; ordinal < columnNames.Length; ++ordinal)
 			{
@@ -404,7 +584,8 @@ namespace SecurityDriven.TinyORM.Utils
 				if (setMethod == null) continue;
 
 				string dataTypeName = dataTypeNames != null ? dataTypeNames[ordinal] : null;
-				EmitAssignColumn(il, entityLocal, ordinal, prop.PropertyType, setMethod, columnTypes[ordinal], dataTypeName, ref defaultLocals);
+				bool isNotNull = ordinal < 64 && ((notNullMask & (1UL << ordinal)) != 0);
+				EmitAssignColumn(il, entityLocal, ordinal, prop.PropertyType, setMethod, columnTypes[ordinal], dataTypeName, isNotNull, ref defaultLocals, ref sqlLocals);
 			}//for
 		}// EmitPropertyAssignments<T>()
 
@@ -416,7 +597,9 @@ namespace SecurityDriven.TinyORM.Utils
 					MethodInfo setMethod,
 					Type fieldType,
 					string dataTypeName,
-					ref Dictionary<Type, LocalBuilder> defaultLocals)
+					bool isNotNull,
+					ref Dictionary<Type, LocalBuilder> defaultLocals,
+					ref Dictionary<Type, LocalBuilder> sqlLocals)
 		{
 			// Push target entity onto stack
 			if (entityLocal != null)
@@ -437,18 +620,74 @@ namespace SecurityDriven.TinyORM.Utils
 
 			if (propType == ILGen.ObjectType)
 			{
-				var objSetLabel = il.DefineLabel();
 				il.Emit(OpCodes.Ldarg_0);
 				ILGen.EmitLdcI4(il, ordinal);
 				il.Emit(OpCodes.Callvirt, s_getValueMethod);
-				il.Emit(OpCodes.Dup);
-				il.Emit(OpCodes.Ldsfld, ILGen.DbNullValueField);
-				il.Emit(OpCodes.Bne_Un_S, objSetLabel);
-				il.Emit(OpCodes.Pop);
-				il.Emit(OpCodes.Ldnull);
-				il.MarkLabel(objSetLabel);
+				if (!isNotNull)
+				{
+					var objSetLabel = il.DefineLabel();
+					il.Emit(OpCodes.Dup);
+					il.Emit(OpCodes.Ldsfld, ILGen.DbNullValueField);
+					il.Emit(OpCodes.Bne_Un_S, objSetLabel);
+					il.Emit(OpCodes.Pop);
+					il.Emit(OpCodes.Ldnull);
+					il.MarkLabel(objSetLabel);
+				}
 				ILGen.EmitInstanceCall(il, setMethod, targetKnownNonNull: entityLocal != null);
 				return;
+			}
+
+			if (isNotNull)
+			{
+				EmitReadNonNullValue(il, ordinal, propType, fieldType, dataTypeName);
+				ILGen.EmitInstanceCall(il, setMethod, targetKnownNonNull: entityLocal != null);
+				return;
+			}
+
+			// Single-read GetSql* fast-path for nullable primitives & enums (avoids virtual IsDBNull + Get* double call)
+			var nullableUnderlying = Nullable.GetUnderlyingType(propType);
+			var coreType = nullableUnderlying ?? propType;
+			var readType = coreType.IsEnum ? Enum.GetUnderlyingType(coreType) : coreType;
+			if (readType == fieldType)
+			{
+				var sqlInfo = GetSqlTypeReaderInfo(readType);
+				if (sqlInfo != null)
+				{
+					sqlLocals ??= new Dictionary<Type, LocalBuilder>(4);
+					if (!sqlLocals.TryGetValue(sqlInfo.SqlStructType, out var sqlLocal))
+					{
+						sqlLocal = il.DeclareLocal(sqlInfo.SqlStructType);
+						sqlLocals.Add(sqlInfo.SqlStructType, sqlLocal);
+					}
+
+					il.Emit(OpCodes.Ldarg_0);
+					ILGen.EmitLdcI4(il, ordinal);
+					ILGen.EmitInstanceCall(il, sqlInfo.ReaderMethod, targetKnownNonNull: true);
+					EmitStloc(il, sqlLocal);
+
+					var sqlIsNullLabel = il.DefineLabel();
+					var sqlSetLabel = il.DefineLabel();
+
+					EmitLdloca(il, sqlLocal);
+					il.Emit(OpCodes.Call, sqlInfo.IsNullGetter);
+					il.Emit(OpCodes.Brtrue_S, sqlIsNullLabel);
+
+					EmitLdloca(il, sqlLocal);
+					il.Emit(OpCodes.Call, sqlInfo.ValueGetter);
+					if (nullableUnderlying != null)
+					{
+						var nullableCtor = propType.GetConstructor([nullableUnderlying]);
+						il.Emit(OpCodes.Newobj, nullableCtor);
+					}
+					il.Emit(OpCodes.Br_S, sqlSetLabel);
+
+					il.MarkLabel(sqlIsNullLabel);
+					ILGen.EmitLoadDefault(il, propType, ref defaultLocals);
+
+					il.MarkLabel(sqlSetLabel);
+					ILGen.EmitInstanceCall(il, setMethod, targetKnownNonNull: entityLocal != null);
+					return;
+				}
 			}
 
 			var isNullLabel = il.DefineLabel();
@@ -458,11 +697,11 @@ namespace SecurityDriven.TinyORM.Utils
 			il.Emit(OpCodes.Ldarg_0);
 			ILGen.EmitLdcI4(il, ordinal);
 			il.Emit(OpCodes.Callvirt, s_isDBNullMethod);
-			il.Emit(OpCodes.Brtrue, isNullLabel);
+			il.Emit(OpCodes.Brtrue_S, isNullLabel);
 
 			// Non-null path: read typed value onto stack
 			EmitReadNonNullValue(il, ordinal, propType, fieldType, dataTypeName);
-			il.Emit(OpCodes.Br, setLabel);
+			il.Emit(OpCodes.Br_S, setLabel);
 
 			// Null path: push default(propType)
 			il.MarkLabel(isNullLabel);
@@ -629,9 +868,44 @@ namespace SecurityDriven.TinyORM.Utils
 			if (type == typeof(double)) return s_getDoubleMethod;
 			if (type == typeof(float)) return s_getFloatMethod;
 			if (type == typeof(DateTimeOffset)) return s_getDateTimeOffsetMethod;
-			if (type == s_timeSpanType) return s_getTimeSpanMethod;
+			if (type == typeof(TimeSpan)) return s_getTimeSpanMethod;
 			return null;
 		}// GetTypedReaderMethod()
+
+		static SqlTypeReaderInfo GetSqlTypeReaderInfo(Type type)
+		{
+			if (type == typeof(int)) return s_sqlInt32Info;
+			if (type == typeof(long)) return s_sqlInt64Info;
+			if (type == typeof(bool)) return s_sqlBooleanInfo;
+			if (type == typeof(short)) return s_sqlInt16Info;
+			if (type == typeof(byte)) return s_sqlByteInfo;
+			if (type == typeof(double)) return s_sqlDoubleInfo;
+			if (type == typeof(float)) return s_sqlSingleInfo;
+			return null;
+		}// GetSqlTypeReaderInfo()
+
+		static void EmitStloc(ILGenerator il, LocalBuilder local)
+		{
+			int idx = local.LocalIndex;
+			switch (idx)
+			{
+				case 0: il.Emit(OpCodes.Stloc_0); break;
+				case 1: il.Emit(OpCodes.Stloc_1); break;
+				case 2: il.Emit(OpCodes.Stloc_2); break;
+				case 3: il.Emit(OpCodes.Stloc_3); break;
+				default:
+					if (idx <= 255) il.Emit(OpCodes.Stloc_S, (byte)idx);
+					else il.Emit(OpCodes.Stloc, local);
+					break;
+			}
+		}// EmitStloc()
+
+		static void EmitLdloca(ILGenerator il, LocalBuilder local)
+		{
+			int idx = local.LocalIndex;
+			if (idx <= 255) il.Emit(OpCodes.Ldloca_S, (byte)idx);
+			else il.Emit(OpCodes.Ldloca, local);
+		}// EmitLdloca()
 		#endregion
 	}// class SqlDataReaderDeserializer
 }//ns

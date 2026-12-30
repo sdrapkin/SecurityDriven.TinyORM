@@ -504,16 +504,28 @@ namespace SecurityDriven.TinyORM
 							if (entityFactory == null)
 							{
 								var materialize = entry.CreateAndPopulate;
+								int rowCount = 0;
 								do
 								{
+									if (rowCount == SqlDataReaderDeserializer.ADAPTIVE_NOTNULL_THRESHOLD)
+									{
+										materialize = entry.GetAdaptiveCreateAndPopulate(reader);
+									}
+									++rowCount;
 									result.Add(materialize(reader));
 								} while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false));
 							}
 							else
 							{
 								var populate = entry.GetPopulator();
+								int rowCount = 0;
 								do
 								{
+									if (rowCount == SqlDataReaderDeserializer.ADAPTIVE_NOTNULL_THRESHOLD)
+									{
+										populate = entry.GetAdaptivePopulator(reader);
+									}
+									++rowCount;
 									var entity = entityFactory();
 									populate(reader, entity);
 									result.Add(entity);

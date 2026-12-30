@@ -27,32 +27,81 @@ namespace SecurityDriven.TinyORM.Utils
 		public const BindingFlags propertyBindingFlags = (BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
 		public const string PARAM_PREFIX = "@";
 
+		struct RuntimeObjToDictCache
+		{
+			public Type Type;
+			public Func<object, Dictionary<string, (object, Type)>> Convert;
+		}// struct RuntimeObjToDictCache
+
 		static readonly ConcurrentDictionary<Type, Func<object, Dictionary<string, (object, Type)>>> s_runtimeObjToDict = new(Util.FastTypeComparer.Instance);
 		static readonly ConcurrentDictionary<Type, Func<object, Dictionary<string, (object, Type)>>> s_runtimeObjToDictParam = new(Util.FastTypeComparer.Instance);
 		static readonly Func<Type, Func<object, Dictionary<string, (object, Type)>>> s_createRuntimeObjToDict = static t => CreateRuntimeObjectToDictionaryDelegate(t, string.Empty);
 		static readonly Func<Type, Func<object, Dictionary<string, (object, Type)>>> s_createRuntimeObjToDictParam = static t => CreateRuntimeObjectToDictionaryDelegate(t, PARAM_PREFIX);
 
+		[ThreadStatic] static RuntimeObjToDictCache t_lastObjToDict;
+		[ThreadStatic] static RuntimeObjToDictCache t_lastObjToDictParam;
+
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public static Dictionary<string, (object, Type)> ObjectToDictionary<T>(T obj) where T : class
 		{
 			ArgumentNullException.ThrowIfNull(obj);
-			if (typeof(T).IsSealed || (typeof(T) != ILGen.ObjectType && object.ReferenceEquals(obj.GetType(), typeof(T))))
+			if (typeof(T) != typeof(object) && obj.GetType() == typeof(T))
 			{
 				return ObjectToDictionaryCache<T>.Convert(obj);
 			}
-			return s_runtimeObjToDict.GetOrAdd(obj.GetType(), s_createRuntimeObjToDict)(obj);
+			return ObjectToDictionaryRuntime(obj);
 		}// ObjectToDictionary<T>()
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public static Dictionary<string, (object, Type)> ObjectToDictionary_Parameterized<T>(T obj) where T : class
 		{
 			ArgumentNullException.ThrowIfNull(obj);
-			if (typeof(T).IsSealed || (typeof(T) != ILGen.ObjectType && object.ReferenceEquals(obj.GetType(), typeof(T))))
+			if (typeof(T) != typeof(object) && obj.GetType() == typeof(T))
 			{
 				return ObjectToDictionaryParameterizedCache<T>.Convert(obj);
 			}
-			return s_runtimeObjToDictParam.GetOrAdd(obj.GetType(), s_createRuntimeObjToDictParam)(obj);
+			return ObjectToDictionaryParameterizedRuntime(obj);
 		}// ObjectToDictionary_Parameterized<T>()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static Dictionary<string, (object, Type)> ObjectToDictionaryRuntime(object obj)
+		{
+			var runtimeType = obj.GetType();
+			ref var last = ref t_lastObjToDict;
+			if (object.ReferenceEquals(last.Type, runtimeType))
+			{
+				return last.Convert(obj);
+			}
+
+			if (!s_runtimeObjToDict.TryGetValue(runtimeType, out var convert))
+			{
+				convert = s_runtimeObjToDict.GetOrAdd(runtimeType, s_createRuntimeObjToDict);
+			}
+
+			last.Convert = convert;
+			last.Type = runtimeType;
+			return convert(obj);
+		}// ObjectToDictionaryRuntime()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static Dictionary<string, (object, Type)> ObjectToDictionaryParameterizedRuntime(object obj)
+		{
+			var runtimeType = obj.GetType();
+			ref var last = ref t_lastObjToDictParam;
+			if (object.ReferenceEquals(last.Type, runtimeType))
+			{
+				return last.Convert(obj);
+			}
+
+			if (!s_runtimeObjToDictParam.TryGetValue(runtimeType, out var convert))
+			{
+				convert = s_runtimeObjToDictParam.GetOrAdd(runtimeType, s_createRuntimeObjToDictParam);
+			}
+
+			last.Convert = convert;
+			last.Type = runtimeType;
+			return convert(obj);
+		}// ObjectToDictionaryParameterizedRuntime()
 
 		internal static PropertyGetter<T>[] GetPropertyGetterArray<T>(Type type, string prefix = "") where T : class
 		{

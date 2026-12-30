@@ -1,9 +1,11 @@
 ﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
+using System.Threading;
 
 namespace SecurityDriven.TinyORM
 {
@@ -25,6 +27,8 @@ namespace SecurityDriven.TinyORM
 
 		static readonly ConcurrentDictionary<Type, RuntimeSnapshotPlan> s_runtimePlans = new(Util.FastTypeComparer.Instance);
 		static readonly Func<Type, RuntimeSnapshotPlan> s_createRuntimePlan = static t => new RuntimeSnapshotPlan(t);
+
+		[ThreadStatic] static RuntimeSnapshotPlan t_lastRuntimePlan;
 
 		readonly string[] names;
 		readonly object[] values;
@@ -54,7 +58,9 @@ namespace SecurityDriven.TinyORM
 			if (fieldMap.Count == fieldCount)
 			{
 				var snapshotValues = new object[fieldCount];
-				for (int i = 0; i < fieldCount; ++i)
+				if ((uint)snapshotValues.Length > (uint)rowValues.Length) ThrowIndexOutOfRangeException();
+
+				for (int i = 0; i < snapshotValues.Length; ++i)
 				{
 					var val = rowValues[i];
 					snapshotValues[i] = object.ReferenceEquals(val, DBNull.Value) ? null : val;
@@ -64,6 +70,10 @@ namespace SecurityDriven.TinyORM
 
 			return CreateFromDuplicateColumnRowStore(rowValues, fieldMap);
 		}// Create(RowStore)
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		[DoesNotReturn]
+		static void ThrowIndexOutOfRangeException() => throw new IndexOutOfRangeException();
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static Snapshot CreateFromDuplicateColumnRowStore(object[] rowValues, Dictionary<string, int> fieldMap)
@@ -90,9 +100,8 @@ namespace SecurityDriven.TinyORM
 		public static Snapshot Create<T>(T obj) where T : class
 		{
 			ArgumentNullException.ThrowIfNull(obj);
-			if (obj is RowStore rowStore) return Create(rowStore);
 
-			if (typeof(T).IsSealed || (typeof(T) != ILGen.ObjectType && object.ReferenceEquals(obj.GetType(), typeof(T))))
+			if (typeof(T) != typeof(object) && obj.GetType() == typeof(T))
 			{
 				var names = SnapshotPlan<T>.Names;
 				if (names.Length == 0) return s_empty;
@@ -100,11 +109,19 @@ namespace SecurityDriven.TinyORM
 				return new Snapshot(names, SnapshotPlan<T>.CaptureValues(obj), SnapshotPlan<T>.NameToIndex);
 			}
 
-			var runtimePlan = s_runtimePlans.GetOrAdd(obj.GetType(), s_createRuntimePlan);
+			return CreateRuntime(obj);
+		}// Create<T>()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static Snapshot CreateRuntime(object obj)
+		{
+			if (obj is RowStore rowStore) return Create(rowStore);
+
+			var runtimePlan = GetRuntimePlan(obj.GetType());
 			if (runtimePlan.Names.Length == 0) return s_empty;
 
 			return new Snapshot(runtimePlan.Names, runtimePlan.CaptureValues(obj), runtimePlan.NameToIndex);
-		}// Create<T>()
+		}// CreateRuntime()
 
 		/// <summary>Returns a predicate for changed property names (those that name-match to another "snapshot" but have different values), or a "Snapshot.NoDifference" predicate.</summary>
 		public Predicate<string> Diff(Snapshot snapshot)
@@ -121,14 +138,18 @@ namespace SecurityDriven.TinyORM
 			if (object.ReferenceEquals(this.names, snapshot.names))
 			{
 				var sharedNames = this.names;
-				for (int i = 0; i < thisValues.Length; ++i)
+				int len = thisValues.Length;
+				if (otherValues.Length == len && sharedNames.Length == len)
 				{
-					if (!object.Equals(thisValues[i], otherValues[i]))
+					for (int i = 0; i < thisValues.Length; ++i)
 					{
-						diff.Add(sharedNames[i]);
-					}
-				}//for
-				return diff.ToPredicate();
+						if (!object.Equals(thisValues[i], otherValues[i]))
+						{
+							diff.Add(sharedNames[i]);
+						}
+					}//for
+					return diff.ToPredicate();
+				}
 			}
 
 			// Iterate the smaller snapshot and probe the larger snapshot's index map
@@ -152,14 +173,17 @@ namespace SecurityDriven.TinyORM
 				largeValues = thisValues;
 			}
 
-			for (int i = 0; i < smallNames.Length; ++i)
+			if (smallNames.Length == smallValues.Length)
 			{
-				string key = smallNames[i];
-				if (largeMap.TryGetValue(key, out int otherIndex) && !object.Equals(smallValues[i], largeValues[otherIndex]))
+				for (int i = 0; i < smallNames.Length; ++i)
 				{
-					diff.Add(key);
-				}
-			}//for
+					string key = smallNames[i];
+					if (largeMap.TryGetValue(key, out int otherIndex) && !object.Equals(smallValues[i], largeValues[otherIndex]))
+					{
+						diff.Add(key);
+					}
+				}//for
+			}
 
 			return diff.ToPredicate();
 		}// Diff(snapshot)
@@ -177,21 +201,48 @@ namespace SecurityDriven.TinyORM
 			if (object.ReferenceEquals(this.names, schema.FieldNames))
 			{
 				var sharedNames = this.names;
-				for (int i = 0; i < thisValues.Length; ++i)
+				if ((uint)thisValues.Length < (uint)rowValues.Length && sharedNames.Length == thisValues.Length)
 				{
-					var val = rowValues[i];
-					if (object.ReferenceEquals(val, DBNull.Value)) val = null;
-
-					if (!object.Equals(val, thisValues[i]))
+					for (int i = 0; i < thisValues.Length; ++i)
 					{
-						diff.Add(sharedNames[i]);
-					}
-				}//for
-				return diff.ToPredicate();
+						var val = rowValues[i];
+						if (object.ReferenceEquals(val, DBNull.Value)) val = null;
+
+						if (!object.Equals(val, thisValues[i]))
+						{
+							diff.Add(sharedNames[i]);
+						}
+					}//for
+					return diff.ToPredicate();
+				}
+			}
+
+			var fieldMap = schema.FieldMap;
+			if (thisValues.Length <= fieldMap.Count)
+			{
+				var thisNames = this.names;
+				if (thisNames.Length == thisValues.Length)
+				{
+					for (int i = 0; i < thisValues.Length; ++i)
+					{
+						string key = thisNames[i];
+						if (fieldMap.TryGetValue(key, out int colIndex))
+						{
+							var val = rowValues[colIndex];
+							if (object.ReferenceEquals(val, DBNull.Value)) val = null;
+
+							if (!object.Equals(val, thisValues[i]))
+							{
+								diff.Add(key);
+							}
+						}
+					}//for
+					return diff.ToPredicate();
+				}
 			}
 
 			var thisMap = this.nameToIndex;
-			foreach (var kvp in schema.FieldMap)
+			foreach (var kvp in fieldMap)
 			{
 				if (thisMap.TryGetValue(kvp.Key, out int thisIndex))
 				{
@@ -212,12 +263,11 @@ namespace SecurityDriven.TinyORM
 		public Predicate<string> Diff<T>(T obj) where T : class
 		{
 			ArgumentNullException.ThrowIfNull(obj);
-			if (obj is RowStore rowStore) return Diff(rowStore);
 
 			var thisValues = this.values;
 			if (thisValues.Length == 0) return NoDifference;
 
-			if (typeof(T).IsSealed || (typeof(T) != ILGen.ObjectType && object.ReferenceEquals(obj.GetType(), typeof(T))))
+			if (typeof(T) != typeof(object) && obj.GetType() == typeof(T))
 			{
 				var typeNames = SnapshotPlan<T>.Names;
 				if (typeNames.Length == 0) return NoDifference;
@@ -233,7 +283,15 @@ namespace SecurityDriven.TinyORM
 				return DiffByGetters(this.nameToIndex, thisValues, SnapshotPlan<T>.Getters, obj);
 			}
 
-			var runtimePlan = s_runtimePlans.GetOrAdd(obj.GetType(), s_createRuntimePlan);
+			return DiffRuntime(obj, thisValues);
+		}// Diff<T>()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		Predicate<string> DiffRuntime(object obj, object[] thisValues)
+		{
+			if (obj is RowStore rowStore) return Diff(rowStore);
+
+			var runtimePlan = GetRuntimePlan(obj.GetType());
 			if (runtimePlan.Names.Length == 0) return NoDifference;
 
 			if (object.ReferenceEquals(this.names, runtimePlan.Names))
@@ -244,7 +302,31 @@ namespace SecurityDriven.TinyORM
 			}
 
 			return DiffByGetters(this.nameToIndex, thisValues, runtimePlan.Getters, obj);
-		}// Diff<T>()
+		}// DiffRuntime()
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static RuntimeSnapshotPlan GetRuntimePlan(Type runtimeType)
+		{
+			var last = t_lastRuntimePlan;
+			if (last != null && object.ReferenceEquals(last.RuntimeType, runtimeType))
+			{
+				return last;
+			}
+
+			return GetRuntimePlanSlow(runtimeType);
+		}// GetRuntimePlan()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static RuntimeSnapshotPlan GetRuntimePlanSlow(Type runtimeType)
+		{
+			if (!s_runtimePlans.TryGetValue(runtimeType, out var plan))
+			{
+				plan = s_runtimePlans.GetOrAdd(runtimeType, s_createRuntimePlan);
+			}
+
+			t_lastRuntimePlan = plan;
+			return plan;
+		}// GetRuntimePlanSlow()
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static Predicate<string> DiffByGetters<TObj>(
@@ -300,7 +382,14 @@ namespace SecurityDriven.TinyORM
 			public static readonly DiffSameSchemaDelegate<T> DiffSameSchema;
 
 			static PropertyGetter<T>[] s_getters;
-			public static PropertyGetter<T>[] Getters => s_getters ??= ReflectionHelper_Shared.GetPropertyGetterArray<T>(typeof(T));
+			public static PropertyGetter<T>[] Getters => Volatile.Read(ref s_getters) ?? GetOrCreateGetters();
+
+			[MethodImpl(MethodImplOptions.NoInlining)]
+			static PropertyGetter<T>[] GetOrCreateGetters()
+			{
+				var created = ReflectionHelper_Shared.GetPropertyGetterArray<T>(typeof(T));
+				return Interlocked.CompareExchange(ref s_getters, created, null) ?? created;
+			}// GetOrCreateGetters()
 
 			static SnapshotPlan()
 			{
@@ -334,18 +423,25 @@ namespace SecurityDriven.TinyORM
 
 		sealed class RuntimeSnapshotPlan
 		{
-			readonly Type runtimeType;
+			public readonly Type RuntimeType;
 			public readonly string[] Names;
 			public readonly Dictionary<string, int> NameToIndex;
 			public readonly Func<object, object[]> CaptureValues;
 			public readonly DiffSameSchemaDelegate<object> DiffSameSchema;
 
 			PropertyGetter<object>[] getters;
-			public PropertyGetter<object>[] Getters => this.getters ??= ReflectionHelper_Shared.GetPropertyGetterArray<object>(this.runtimeType);
+			public PropertyGetter<object>[] Getters => Volatile.Read(ref this.getters) ?? GetOrCreateGetters();
+
+			[MethodImpl(MethodImplOptions.NoInlining)]
+			PropertyGetter<object>[] GetOrCreateGetters()
+			{
+				var created = ReflectionHelper_Shared.GetPropertyGetterArray<object>(this.RuntimeType);
+				return Interlocked.CompareExchange(ref this.getters, created, null) ?? created;
+			}// GetOrCreateGetters()
 
 			public RuntimeSnapshotPlan(Type runtimeType)
 			{
-				this.runtimeType = runtimeType;
+				this.RuntimeType = runtimeType;
 				var props = ReflectionHelper_Shared.GetDistinctProperties(runtimeType, forSetter: false);
 				int count = props.Length;
 				if (count == 0)
@@ -386,18 +482,19 @@ namespace SecurityDriven.TinyORM
 			var il = dm.GetILGenerator();
 			var arrLocal = il.DeclareLocal(typeof(object[]));
 			LocalBuilder typedLocal = null;
+			bool isValueType = runtimeType.IsValueType;
 
 			if (castArg0FromObject)
 			{
 				typedLocal = il.DeclareLocal(runtimeType);
 				il.Emit(OpCodes.Ldarg_0);
-				il.Emit(OpCodes.Castclass, runtimeType);
-				il.Emit(OpCodes.Stloc, typedLocal);
+				il.Emit(isValueType ? OpCodes.Unbox_Any : OpCodes.Castclass, runtimeType);
+				EmitStloc(il, typedLocal);
 			}
 
 			ILGen.EmitLdcI4(il, count);
 			il.Emit(OpCodes.Newarr, ILGen.ObjectType);
-			il.Emit(OpCodes.Stloc, arrLocal);
+			EmitStloc(il, arrLocal);
 
 			for (int i = 0; i < count; ++i)
 			{
@@ -405,10 +502,10 @@ namespace SecurityDriven.TinyORM
 				var propType = p.PropertyType;
 				var getMethod = p.GetGetMethod(nonPublic: true);
 
-				il.Emit(OpCodes.Ldloc, arrLocal);
+				EmitLdloc(il, arrLocal);
 				ILGen.EmitLdcI4(il, i);
 				if (typedLocal != null)
-					il.Emit(OpCodes.Ldloc, typedLocal);
+					EmitLoadLocalOrAddr(il, typedLocal, isValueType);
 				else
 					il.Emit(OpCodes.Ldarg_0);
 				ILGen.EmitInstanceCall(il, getMethod, targetKnownNonNull: true);
@@ -425,7 +522,7 @@ namespace SecurityDriven.TinyORM
 				il.Emit(OpCodes.Stelem_Ref);
 			}//for
 
-			il.Emit(OpCodes.Ldloc, arrLocal);
+			EmitLdloc(il, arrLocal);
 			il.Emit(OpCodes.Ret);
 			return dm.CreateDelegate<Func<TObj, object[]>>();
 		}// EmitCaptureValues<TObj>()
@@ -441,16 +538,27 @@ namespace SecurityDriven.TinyORM
 
 			var il = dm.GetILGenerator();
 			LocalBuilder typedLocal = null;
+			bool isValueType = runtimeType.IsValueType;
 
 			if (castArg0FromObject)
 			{
 				typedLocal = il.DeclareLocal(runtimeType);
 				il.Emit(OpCodes.Ldarg_0);
-				il.Emit(OpCodes.Castclass, runtimeType);
-				il.Emit(OpCodes.Stloc, typedLocal);
+				il.Emit(isValueType ? OpCodes.Unbox_Any : OpCodes.Castclass, runtimeType);
+				EmitStloc(il, typedLocal);
 			}
 
-			for (int i = 0; i < props.Length; ++i)
+			int count = props.Length;
+			// Proves snapshotValues != null and snapshotValues.Length >= count once so RyuJIT eliminates N-1 bounds checks
+			if (count > 1)
+			{
+				il.Emit(OpCodes.Ldarg_1);
+				ILGen.EmitLdcI4(il, count - 1);
+				il.Emit(OpCodes.Ldelem_Ref);
+				il.Emit(OpCodes.Pop);
+			}
+
+			for (int i = 0; i < count; ++i)
 			{
 				var p = props[i];
 				var propType = p.PropertyType;
@@ -467,7 +575,7 @@ namespace SecurityDriven.TinyORM
 				}
 
 				if (typedLocal != null)
-					il.Emit(OpCodes.Ldloc, typedLocal);
+					EmitLoadLocalOrAddr(il, typedLocal, isValueType);
 				else
 					il.Emit(OpCodes.Ldarg_0);
 				ILGen.EmitInstanceCall(il, getMethod, targetKnownNonNull: true);
@@ -498,7 +606,7 @@ namespace SecurityDriven.TinyORM
 				}
 
 				var equalLabel = il.DefineLabel();
-				il.Emit(OpCodes.Brtrue, equalLabel);
+				il.Emit(OpCodes.Brtrue_S, equalLabel);
 
 				il.Emit(OpCodes.Ldarg_2);
 				il.Emit(OpCodes.Ldstr, p.Name);
@@ -510,6 +618,51 @@ namespace SecurityDriven.TinyORM
 			il.Emit(OpCodes.Ret);
 			return dm.CreateDelegate<DiffSameSchemaDelegate<TObj>>();
 		}// EmitDiffSameSchema<TObj>()
+
+		static void EmitLoadLocalOrAddr(ILGenerator il, LocalBuilder local, bool byRef)
+		{
+			if (!byRef)
+			{
+				EmitLdloc(il, local);
+				return;
+			}
+
+			int idx = local.LocalIndex;
+			if (idx <= 255) il.Emit(OpCodes.Ldloca_S, (byte)idx);
+			else il.Emit(OpCodes.Ldloca, local);
+		}// EmitLoadLocalOrAddr()
+
+		static void EmitLdloc(ILGenerator il, LocalBuilder local)
+		{
+			int idx = local.LocalIndex;
+			switch (idx)
+			{
+				case 0: il.Emit(OpCodes.Ldloc_0); break;
+				case 1: il.Emit(OpCodes.Ldloc_1); break;
+				case 2: il.Emit(OpCodes.Ldloc_2); break;
+				case 3: il.Emit(OpCodes.Ldloc_3); break;
+				default:
+					if (idx <= 255) il.Emit(OpCodes.Ldloc_S, (byte)idx);
+					else il.Emit(OpCodes.Ldloc, local);
+					break;
+			}
+		}// EmitLdloc()
+
+		static void EmitStloc(ILGenerator il, LocalBuilder local)
+		{
+			int idx = local.LocalIndex;
+			switch (idx)
+			{
+				case 0: il.Emit(OpCodes.Stloc_0); break;
+				case 1: il.Emit(OpCodes.Stloc_1); break;
+				case 2: il.Emit(OpCodes.Stloc_2); break;
+				case 3: il.Emit(OpCodes.Stloc_3); break;
+				default:
+					if (idx <= 255) il.Emit(OpCodes.Stloc_S, (byte)idx);
+					else il.Emit(OpCodes.Stloc, local);
+					break;
+			}
+		}// EmitStloc()
 		#endregion
 
 		#region DiffCollector
@@ -559,14 +712,13 @@ namespace SecurityDriven.TinyORM
 				if (c == 1)
 				{
 					string d0 = this.diff0;
-					return propertyName => string.Equals(propertyName, d0, StringComparison.Ordinal);
+					return propertyName => string.Equals(propertyName, d0);
 				}
 				if (c == 2)
 				{
 					string d0 = this.diff0;
 					string d1 = this.diff1;
-					return propertyName => string.Equals(propertyName, d0, StringComparison.Ordinal)
-						|| string.Equals(propertyName, d1, StringComparison.Ordinal);
+					return propertyName => string.Equals(propertyName, d0) || string.Equals(propertyName, d1);
 				}
 				return this.diffSet.Contains;
 			}// ToPredicate()

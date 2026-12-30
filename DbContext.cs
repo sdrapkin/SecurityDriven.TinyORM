@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Data;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Transactions;
@@ -27,7 +28,8 @@ namespace SecurityDriven.TinyORM
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		internal DbContext(string connectionString)
 		{
-			this.connectionString = connectionString ?? throw new ArgumentNullException(nameof(connectionString));
+			ArgumentNullException.ThrowIfNull(connectionString);
+			this.connectionString = connectionString;
 		}//ctor
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -75,7 +77,7 @@ namespace SecurityDriven.TinyORM
 			[CallerLineNumber] int callerLineNumber = 0
 		)
 		{
-			if (queryInfo == null) ThrowArgumentNullException(nameof(queryInfo));
+			ArgumentNullException.ThrowIfNull(queryInfo);
 			return InternalQueryAsync(sql: queryInfo.SQL, param: queryInfo.GetParameterMapOrNull(), commandTimeout: commandTimeout, sqlTextOnly: sqlTextOnly, cancellationToken: cancellationToken, callerMemberName: callerMemberName, callerFilePath: callerFilePath, callerLineNumber: callerLineNumber);
 		}// QueryAsync() - QueryInfo
 
@@ -138,7 +140,7 @@ namespace SecurityDriven.TinyORM
 			[CallerLineNumber] int callerLineNumber = 0
 		) where T : class, new()
 		{
-			if (queryInfo == null) ThrowArgumentNullException(nameof(queryInfo));
+			ArgumentNullException.ThrowIfNull(queryInfo);
 			return InternalQueryAsync(queryInfo.SQL, queryInfo.GetParameterMapOrNull(), entityFactory, commandTimeout, sqlTextOnly, cancellationToken, callerMemberName, callerFilePath, callerLineNumber);
 		}// QueryAsync<T>() - QueryInfo
 		#endregion
@@ -184,7 +186,7 @@ namespace SecurityDriven.TinyORM
 			[CallerLineNumber] int callerLineNumber = 0
 		)
 		{
-			if (queryInfo == null) ThrowArgumentNullException(nameof(queryInfo));
+			ArgumentNullException.ThrowIfNull(queryInfo);
 			return this.InternalQueryMultipleAsync(sql: queryInfo.SQL, param: queryInfo.GetParameterMapOrNull(), commandTimeout: commandTimeout, sqlTextOnly: sqlTextOnly, cancellationToken: cancellationToken, callerMemberName: callerMemberName, callerFilePath: callerFilePath, callerLineNumber: callerLineNumber);
 		}// QueryMultipleAsync() - QueryInfo
 		#endregion
@@ -199,7 +201,7 @@ namespace SecurityDriven.TinyORM
 			[CallerLineNumber] int callerLineNumber = 0
 		)
 		{
-			if (queryBatch == null) ThrowArgumentNullException(nameof(queryBatch));
+			ArgumentNullException.ThrowIfNull(queryBatch);
 			if (batchSize < 0) ThrowArgumentOutOfRangeException(nameof(batchSize));
 
 			cancellationToken.ThrowIfCancellationRequested();
@@ -209,7 +211,6 @@ namespace SecurityDriven.TinyORM
 			return CommitQueryBatchCoreAsync(queryBatch, batchSize, cancellationToken, callerMemberName, callerFilePath, callerLineNumber);
 		}// CommitQueryBatchAsync()
 
-		[System.Diagnostics.CodeAnalysis.SuppressMessage("Microsoft.Security", "CA2100:Review SQL queries for security vulnerabilities")]
 		async Task<int> CommitQueryBatchCoreAsync(
 			QueryBatch queryBatch,
 			int batchSize,
@@ -218,8 +219,7 @@ namespace SecurityDriven.TinyORM
 			string callerFilePath,
 			int callerLineNumber)
 		{
-			var queryList = queryBatch.queryList;
-			int queryBatchCount = queryList.Count;
+			int queryBatchCount = queryBatch.queryList.Count;
 			int effectiveBatchSize = batchSize == 0 ? this.batchSize : batchSize;
 			int shortBatchSize = effectiveBatchSize / 3;
 			int cumulativeResult = 0;
@@ -261,23 +261,7 @@ namespace SecurityDriven.TinyORM
 							Timeout = 0 // infinite timeout for all commands in the batch
 						};
 
-						var batchCommands = sqlBatch.BatchCommands;
-						for (int i = 0; i < currentBatchCount; ++i)
-						{
-							var element = queryList[offset + i];
-							string originalSql = element.Item1;
-							string sql = originalSql;
-							var batchCommand = new SqlBatchCommand();
-
-							if (element.Item2 != null)
-							{
-								CommandExtensions.BindParametersFromDictionary(ref sql, batchCommand.Parameters, element.Item2);
-							}
-
-							CommandExtensions.SetupMetaParameters(batchCommand.Parameters, callerIdentity, codeTraceString);
-							batchCommand.CommandText = CommandExtensions.WrapSqlIfUnmodified(originalSql, sql, isBatch: true);
-							batchCommands.Add(batchCommand);
-						}//for
+						PopulateSqlBatch(sqlBatch, queryBatch, offset, currentBatchCount, callerIdentity, codeTraceString);
 
 						cumulativeResult += await sqlBatch.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 						offset += currentBatchCount;
@@ -299,6 +283,37 @@ namespace SecurityDriven.TinyORM
 
 			return cumulativeResult;
 		}// CommitQueryBatchCoreAsync()
+
+		[System.Diagnostics.CodeAnalysis.SuppressMessage("Microsoft.Security", "CA2100:Review SQL queries for security vulnerabilities")]
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static void PopulateSqlBatch(
+			SqlBatch sqlBatch,
+			QueryBatch queryBatch,
+			int offset,
+			int count,
+			byte[] callerIdentity,
+			string codeTraceString)
+		{
+			var slice = CollectionsMarshal.AsSpan(queryBatch.queryList).Slice(offset, count);
+			var batchCommands = sqlBatch.BatchCommands;
+
+			for (int i = 0; i < slice.Length; ++i)
+			{
+				ref readonly var element = ref slice[i];
+				string sql = CommandExtensions.GetWrappedSql(element.Item1, isBatch: true);
+				var batchCommand = new SqlBatchCommand();
+				var batchParameters = batchCommand.Parameters;
+
+				if (element.Item2 != null)
+				{
+					CommandExtensions.BindParametersFromDictionary(ref sql, batchParameters, element.Item2);
+				}
+
+				CommandExtensions.SetupMetaParameters(batchParameters, callerIdentity, codeTraceString);
+				batchCommand.CommandText = sql;
+				batchCommands.Add(batchCommand);
+			}//for
+		}// PopulateSqlBatch()
 		#endregion
 
 		#region InternalQueryMultipleAsync()
@@ -313,8 +328,8 @@ namespace SecurityDriven.TinyORM
 			[CallerLineNumber] int callerLineNumber = 0
 		) where TParamType : class
 		{
-			if (sql == null) ThrowArgumentNullException(nameof(sql));
-			if (commandTimeout.HasValue && commandTimeout.GetValueOrDefault() < 0)
+			ArgumentNullException.ThrowIfNull(sql);
+			if (commandTimeout.GetValueOrDefault() < 0)
 			{
 				ThrowArgumentOutOfRangeException(nameof(commandTimeout));
 			}
@@ -382,8 +397,8 @@ namespace SecurityDriven.TinyORM
 			[CallerLineNumber] int callerLineNumber = 0
 		) where TParamType : class
 		{
-			if (sql == null) ThrowArgumentNullException(nameof(sql));
-			if (commandTimeout.HasValue && commandTimeout.GetValueOrDefault() < 0)
+			ArgumentNullException.ThrowIfNull(sql);
+			if (commandTimeout.GetValueOrDefault() < 0)
 			{
 				ThrowArgumentOutOfRangeException(nameof(commandTimeout));
 			}
@@ -423,13 +438,14 @@ namespace SecurityDriven.TinyORM
 							var resultSchema = ResultSetSchema.GetOrCreate(reader, resultSetId: 0);
 							int fieldCount = resultSchema.FieldNames.Length;
 
-							do
+							for (; ; )
 							{
-								var rowValues = new object[fieldCount + 1];
-								rowValues[fieldCount] = resultSchema;
-								reader.GetValues(rowValues);
-								result.Add(new RowStore(rowValues));
-							} while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false));
+								Task<bool> pendingRead = DrainRowStores(reader, result, resultSchema, fieldCount, cancellationToken);
+								if (pendingRead == null || !await pendingRead.ConfigureAwait(false))
+								{
+									break;
+								}
+							}//for
 						}
 					}// comm
 
@@ -461,8 +477,8 @@ namespace SecurityDriven.TinyORM
 			[CallerLineNumber] int callerLineNumber = 0
 		) where TParamType : class where T : class, new()
 		{
-			if (sql == null) ThrowArgumentNullException(nameof(sql));
-			if (commandTimeout.HasValue && commandTimeout.GetValueOrDefault() < 0)
+			ArgumentNullException.ThrowIfNull(sql);
+			if (commandTimeout.GetValueOrDefault() < 0)
 			{
 				ThrowArgumentOutOfRangeException(nameof(commandTimeout));
 			}
@@ -504,32 +520,26 @@ namespace SecurityDriven.TinyORM
 							if (entityFactory == null)
 							{
 								var materialize = entry.CreateAndPopulate;
-								int rowCount = 0;
-								do
+								for (; ; )
 								{
-									if (rowCount == SqlDataReaderDeserializer.ADAPTIVE_NOTNULL_THRESHOLD)
+									Task<bool> pendingRead = DrainEntities(reader, result, entry, ref materialize, cancellationToken);
+									if (pendingRead == null || !await pendingRead.ConfigureAwait(false))
 									{
-										materialize = entry.GetAdaptiveCreateAndPopulate(reader);
+										break;
 									}
-									++rowCount;
-									result.Add(materialize(reader));
-								} while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false));
+								}//for
 							}
 							else
 							{
 								var populate = entry.GetPopulator();
-								int rowCount = 0;
-								do
+								for (; ; )
 								{
-									if (rowCount == SqlDataReaderDeserializer.ADAPTIVE_NOTNULL_THRESHOLD)
+									Task<bool> pendingRead = DrainEntitiesWithFactory(reader, result, entry, entityFactory, ref populate, cancellationToken);
+									if (pendingRead == null || !await pendingRead.ConfigureAwait(false))
 									{
-										populate = entry.GetAdaptivePopulator(reader);
+										break;
 									}
-									++rowCount;
-									var entity = entityFactory();
-									populate(reader, entity);
-									result.Add(entity);
-								} while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false));
+								}//for
 							}
 						}
 					}// comm
@@ -548,6 +558,97 @@ namespace SecurityDriven.TinyORM
 				throw;
 			}
 		}// InternalQueryAsync<TParamType, T>()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static Task<bool> DrainRowStores(
+			SqlDataReader reader,
+			List<RowStore> result,
+			ResultSetSchema resultSchema,
+			int fieldCount,
+			CancellationToken cancellationToken)
+		{
+			int allocLength = fieldCount + 1;
+			for (; ; )
+			{
+				var rowValues = new object[allocLength];
+				rowValues[fieldCount] = resultSchema;
+				reader.GetValues(rowValues);
+				result.Add(new RowStore(rowValues));
+
+				Task<bool> readTask = reader.ReadAsync(cancellationToken);
+				if (!readTask.IsCompletedSuccessfully)
+				{
+					return readTask;
+				}
+				if (!readTask.Result)
+				{
+					return null;
+				}
+			}//for
+		}// DrainRowStores()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static Task<bool> DrainEntities<T>(
+			SqlDataReader reader,
+			List<T> result,
+			SqlDataReaderDeserializer.SchemaEntry<T> entry,
+			ref Func<SqlDataReader, T> materialize,
+			CancellationToken cancellationToken) where T : class, new()
+		{
+			var mat = materialize;
+			for (; ; )
+			{
+				if (result.Count == SqlDataReaderDeserializer.ADAPTIVE_NOTNULL_THRESHOLD)
+				{
+					mat = entry.GetAdaptiveCreateAndPopulate(reader);
+					materialize = mat;
+				}
+				result.Add(mat(reader));
+
+				Task<bool> readTask = reader.ReadAsync(cancellationToken);
+				if (!readTask.IsCompletedSuccessfully)
+				{
+					return readTask;
+				}
+				if (!readTask.Result)
+				{
+					return null;
+				}
+			}//for
+		}// DrainEntities<T>()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static Task<bool> DrainEntitiesWithFactory<T>(
+			SqlDataReader reader,
+			List<T> result,
+			SqlDataReaderDeserializer.SchemaEntry<T> entry,
+			Func<T> entityFactory,
+			ref Action<SqlDataReader, T> populate,
+			CancellationToken cancellationToken) where T : class, new()
+		{
+			var pop = populate;
+			for (; ; )
+			{
+				if (result.Count == SqlDataReaderDeserializer.ADAPTIVE_NOTNULL_THRESHOLD)
+				{
+					pop = entry.GetAdaptivePopulator(reader);
+					populate = pop;
+				}
+				var entity = entityFactory();
+				pop(reader, entity);
+				result.Add(entity);
+
+				Task<bool> readTask = reader.ReadAsync(cancellationToken);
+				if (!readTask.IsCompletedSuccessfully)
+				{
+					return readTask;
+				}
+				if (!readTask.Result)
+				{
+					return null;
+				}
+			}//for
+		}// DrainEntitiesWithFactory<T>()
 		#endregion
 
 		#region FetchSingleRowStoreResultSetAsync()
@@ -562,13 +663,14 @@ namespace SecurityDriven.TinyORM
 			var resultSchema = ResultSetSchema.GetOrCreate(reader, resultSetId);
 			int fieldCount = resultSchema.FieldNames.Length;
 
-			do
+			for (; ; )
 			{
-				var rowValues = new object[fieldCount + 1];
-				rowValues[fieldCount] = resultSchema;
-				reader.GetValues(rowValues);
-				rowStoreList.Add(new RowStore(rowValues));
-			} while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false));
+				Task<bool> pendingRead = DrainRowStores(reader, rowStoreList, resultSchema, fieldCount, cancellationToken);
+				if (pendingRead == null || !await pendingRead.ConfigureAwait(false))
+				{
+					break;
+				}
+			}//for
 
 			return rowStoreList;
 		}// FetchSingleRowStoreResultSetAsync()
@@ -605,17 +707,16 @@ namespace SecurityDriven.TinyORM
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public static TransactionScope CreateTransactionScope(TransactionScopeOption scopeOption, TransactionOptions transactionOptions)
 		{
-			var current_ts = Transaction.Current;
-			if (current_ts == null || scopeOption != TransactionScopeOption.Required || current_ts.IsolationLevel == transactionOptions.IsolationLevel)
+			if (scopeOption == TransactionScopeOption.Required)
 			{
-				return new TransactionScope(scopeOption, transactionOptions, TransactionScopeAsyncFlowOption.Enabled);
+				var current_ts = Transaction.Current;
+				if (current_ts != null && current_ts.IsolationLevel != transactionOptions.IsolationLevel)
+				{
+					transactionOptions.IsolationLevel = current_ts.IsolationLevel;
+				}
 			}
 
-			return new TransactionScope(
-				scopeOption,
-				new TransactionOptions { IsolationLevel = current_ts.IsolationLevel, Timeout = transactionOptions.Timeout },
-				TransactionScopeAsyncFlowOption.Enabled
-			);
+			return new TransactionScope(scopeOption, transactionOptions, TransactionScopeAsyncFlowOption.Enabled);
 		}// CreateTransactionScope()
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
@@ -638,7 +739,7 @@ namespace SecurityDriven.TinyORM
 		/// </summary>
 		public void AttachAmbientConnection(SqlConnection connection)
 		{
-			if (connection == null) ThrowArgumentNullException(nameof(connection));
+			ArgumentNullException.ThrowIfNull(connection);
 			ConnectionCache.AttachExternalConnection(this, Transaction.Current, connection);
 		}// AttachAmbientConnection()
 
@@ -650,7 +751,7 @@ namespace SecurityDriven.TinyORM
 			Func<SqlConnection, CancellationToken, Task<TResult>> actionAsync,
 			CancellationToken cancellationToken = default)
 		{
-			if (actionAsync == null) ThrowArgumentNullException(nameof(actionAsync));
+			ArgumentNullException.ThrowIfNull(actionAsync);
 
 			var ambientTransaction = Transaction.Current;
 			using var ts = ambientTransaction == null ? CreateTransactionScope() : null;
@@ -688,8 +789,8 @@ namespace SecurityDriven.TinyORM
 			[MethodImpl(MethodImplOptions.AggressiveInlining)]
 			set
 			{
-				if (value == null) ThrowArgumentNullException(nameof(value));
-				var newCallerIdentityDelegate = (value == CallerIdentity.AnonymousDelegate) ? null : value;
+				ArgumentNullException.ThrowIfNull(value);
+				var newCallerIdentityDelegate = object.ReferenceEquals(value, CallerIdentity.AnonymousDelegate) ? null : value;
 				Volatile.Write(ref this.callerIdentityDelegate, newCallerIdentityDelegate);
 			}
 		}// CallerIdentityDelegate
@@ -727,9 +828,9 @@ namespace SecurityDriven.TinyORM
 			[CallerLineNumber] int callerLineNumber = 0
 			) where TParamType : class
 		{
-			if (sql == null) ThrowArgumentNullException(nameof(sql));
-			if (actionAsync == null) ThrowArgumentNullException(nameof(actionAsync));
-			if (commandTimeout.HasValue && commandTimeout.GetValueOrDefault() < 0)
+			ArgumentNullException.ThrowIfNull(sql);
+			ArgumentNullException.ThrowIfNull(actionAsync);
+			if (commandTimeout.GetValueOrDefault() < 0)
 			{
 				ThrowArgumentOutOfRangeException(nameof(commandTimeout));
 			}
@@ -810,9 +911,6 @@ namespace SecurityDriven.TinyORM
 			}
 		}// BatchSize
 		#endregion
-
-		[MethodImpl(MethodImplOptions.NoInlining)]
-		static void ThrowArgumentNullException(string paramName) => throw new ArgumentNullException(paramName);
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void ThrowArgumentOutOfRangeException(string paramName) => throw new ArgumentOutOfRangeException(paramName);

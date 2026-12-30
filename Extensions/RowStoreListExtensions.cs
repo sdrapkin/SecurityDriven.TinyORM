@@ -9,7 +9,7 @@ namespace SecurityDriven.TinyORM.Extensions
 {
 	public static class RowStoreListExtensions
 	{
-		const int PARALLEL_TO_OBJECT_THRESHOLD = 512;
+		const int PARALLEL_TO_OBJECT_THRESHOLD = 4096;
 		const int PARALLEL_TO_MAPPED_THRESHOLD = 64;
 
 		/// <summary>Converts a List of RowStore into an array of T-objects on a best-effort-match basis. Parallelized. Does not throw on any mismatches.</summary>
@@ -17,47 +17,29 @@ namespace SecurityDriven.TinyORM.Extensions
 		{
 			ArgumentNullException.ThrowIfNull(listOfRowStore);
 
-			int count = listOfRowStore.Count;
+			ReadOnlySpan<RowStore> span = CollectionsMarshal.AsSpan(listOfRowStore);
+			int count = span.Length;
 			if (count == 0) return Array.Empty<T>();
 
 			T[] newArray = new T[count];
-			ReadOnlySpan<RowStore> span = CollectionsMarshal.AsSpan(listOfRowStore);
 			ResultSetSchema firstSchema = span[0].Schema;
 			Func<object[], T> firstCreate = firstSchema.GetRowValuesPlan<T>().CreateAndPopulate;
 
 			int processorCount = Environment.ProcessorCount;
 			if (count < PARALLEL_TO_OBJECT_THRESHOLD || processorCount <= 1)
 			{
-				for (int i = 0; i < span.Length; ++i)
-				{
-					object[] rowValues = span[i].RowValues;
-					var rowSchema = (ResultSetSchema)rowValues[rowValues.Length - 1];
-					var create = object.ReferenceEquals(rowSchema, firstSchema)
-						? firstCreate
-						: rowSchema.GetRowValuesPlan<T>().CreateAndPopulate;
-
-					newArray[i] = create(rowValues);
-				}//for
+				PopulateSpan(span, newArray, firstSchema, firstCreate);
 				return newArray;
 			}
 
 			RowStore[] arrayOfRowStore = listOfRowStore.GetList_itemsArray();
-			var (chunkSize, chunkCount) = ComputeParallelPartition(count, processorCount, minChunkSize: 128);
+			var (chunkSize, chunkCount) = ComputeParallelPartition(count, minChunkSize: 512, maxChunks: processorCount);
 
 			Parallel.For(0, chunkCount, chunkIndex =>
 			{
 				int start = chunkIndex * chunkSize;
-				int end = Math.Min(start + chunkSize, count);
-				for (int i = start; i < end; ++i)
-				{
-					object[] rowValues = arrayOfRowStore[i].RowValues;
-					var rowSchema = (ResultSetSchema)rowValues[rowValues.Length - 1];
-					var create = object.ReferenceEquals(rowSchema, firstSchema)
-						? firstCreate
-						: rowSchema.GetRowValuesPlan<T>().CreateAndPopulate;
-
-					newArray[i] = create(rowValues);
-				}//for
+				int len = Math.Min(chunkSize, count - start);
+				PopulateSpan(arrayOfRowStore.AsSpan(start, len), newArray.AsSpan(start, len), firstSchema, firstCreate);
 			});
 
 			return newArray;
@@ -69,55 +51,83 @@ namespace SecurityDriven.TinyORM.Extensions
 			ArgumentNullException.ThrowIfNull(listOfRowStore);
 			ArgumentNullException.ThrowIfNull(objectFactory);
 
-			int count = listOfRowStore.Count;
+			ReadOnlySpan<RowStore> span = CollectionsMarshal.AsSpan(listOfRowStore);
+			int count = span.Length;
 			if (count == 0) return Array.Empty<T>();
 
 			T[] newArray = new T[count];
-			ReadOnlySpan<RowStore> span = CollectionsMarshal.AsSpan(listOfRowStore);
 			ResultSetSchema firstSchema = span[0].Schema;
 			Action<object[], T> firstPopulate = firstSchema.GetRowValuesPlan<T>().GetPopulator();
 
 			int processorCount = Environment.ProcessorCount;
 			if (count < PARALLEL_TO_OBJECT_THRESHOLD || processorCount <= 1)
 			{
-				for (int i = 0; i < span.Length; ++i)
-				{
-					T entity = objectFactory();
-					object[] rowValues = span[i].RowValues;
-					var rowSchema = (ResultSetSchema)rowValues[rowValues.Length - 1];
-					var populate = object.ReferenceEquals(rowSchema, firstSchema)
-						? firstPopulate
-						: rowSchema.GetRowValuesPlan<T>().GetPopulator();
-
-					populate(rowValues, entity);
-					newArray[i] = entity;
-				}//for
+				PopulateSpan(span, newArray, objectFactory, firstSchema, firstPopulate);
 				return newArray;
 			}
 
 			RowStore[] arrayOfRowStore = listOfRowStore.GetList_itemsArray();
-			var (chunkSize, chunkCount) = ComputeParallelPartition(count, processorCount, minChunkSize: 128);
+			var (chunkSize, chunkCount) = ComputeParallelPartition(count, minChunkSize: 512, maxChunks: processorCount);
 
 			Parallel.For(0, chunkCount, chunkIndex =>
 			{
 				int start = chunkIndex * chunkSize;
-				int end = Math.Min(start + chunkSize, count);
-				for (int i = start; i < end; ++i)
-				{
-					T entity = objectFactory();
-					object[] rowValues = arrayOfRowStore[i].RowValues;
-					var rowSchema = (ResultSetSchema)rowValues[rowValues.Length - 1];
-					var populate = object.ReferenceEquals(rowSchema, firstSchema)
-						? firstPopulate
-						: rowSchema.GetRowValuesPlan<T>().GetPopulator();
-
-					populate(rowValues, entity);
-					newArray[i] = entity;
-				}//for
+				int len = Math.Min(chunkSize, count - start);
+				PopulateSpan(arrayOfRowStore.AsSpan(start, len), newArray.AsSpan(start, len), objectFactory, firstSchema, firstPopulate);
 			});
 
 			return newArray;
 		}// ToObjectArray<T>(Func<T>)
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static void PopulateSpan<T>(ReadOnlySpan<RowStore> src, Span<T> dst, ResultSetSchema lastSchema, Func<object[], T> lastCreate) where T : class, new()
+		{
+			if (src.Length != dst.Length) ThrowLengthMismatch();
+
+			for (int i = 0; i < dst.Length; ++i)
+			{
+				object[] rowValues = src[i].RowValues;
+				object schemaObj = rowValues[rowValues.Length - 1];
+				if (!object.ReferenceEquals(schemaObj, lastSchema))
+				{
+					lastCreate = ResolveCreator<T>(schemaObj, out lastSchema);
+				}
+				dst[i] = lastCreate(rowValues);
+			}//for
+		}// PopulateSpan<T>()
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static void PopulateSpan<T>(ReadOnlySpan<RowStore> src, Span<T> dst, Func<T> objectFactory, ResultSetSchema lastSchema, Action<object[], T> lastPopulate) where T : class
+		{
+			if (src.Length != dst.Length) ThrowLengthMismatch();
+
+			for (int i = 0; i < dst.Length; ++i)
+			{
+				object[] rowValues = src[i].RowValues;
+				object schemaObj = rowValues[rowValues.Length - 1];
+				if (!object.ReferenceEquals(schemaObj, lastSchema))
+				{
+					lastPopulate = ResolvePopulator<T>(schemaObj, out lastSchema);
+				}
+				T entity = objectFactory();
+				lastPopulate(rowValues, entity);
+				dst[i] = entity;
+			}//for
+		}// PopulateSpan<T>(Func<T>)
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static Func<object[], T> ResolveCreator<T>(object schemaObj, out ResultSetSchema schema) where T : class, new()
+		{
+			schema = (ResultSetSchema)schemaObj;
+			return schema.GetRowValuesPlan<T>().CreateAndPopulate;
+		}// ResolveCreator<T>()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static Action<object[], T> ResolvePopulator<T>(object schemaObj, out ResultSetSchema schema) where T : class
+		{
+			schema = (ResultSetSchema)schemaObj;
+			return schema.GetRowValuesPlan<T>().GetPopulator();
+		}// ResolvePopulator<T>()
 
 		/// <summary>Converts a List of RowStore into an array of T-objects using a provided object mapper. Parallelized.</summary>
 		public static T[] ToMappedObjectArray<T>(this List<RowStore> listOfRowStore, Func<RowStore, T> objectMapper) where T : class
@@ -125,7 +135,8 @@ namespace SecurityDriven.TinyORM.Extensions
 			ArgumentNullException.ThrowIfNull(listOfRowStore);
 			ArgumentNullException.ThrowIfNull(objectMapper);
 
-			int count = listOfRowStore.Count;
+			ReadOnlySpan<RowStore> span = CollectionsMarshal.AsSpan(listOfRowStore);
+			int count = span.Length;
 			if (count == 0) return Array.Empty<T>();
 
 			T[] newArray = new T[count];
@@ -133,34 +144,40 @@ namespace SecurityDriven.TinyORM.Extensions
 
 			if (count < PARALLEL_TO_MAPPED_THRESHOLD || processorCount <= 1)
 			{
-				ReadOnlySpan<RowStore> span = CollectionsMarshal.AsSpan(listOfRowStore);
-				for (int i = 0; i < span.Length; ++i)
-				{
-					newArray[i] = objectMapper(span[i]);
-				}//for
+				MapSpan(span, newArray, objectMapper);
 				return newArray;
 			}
 
 			RowStore[] arrayOfRowStore = listOfRowStore.GetList_itemsArray();
-			var (chunkSize, chunkCount) = ComputeParallelPartition(count, processorCount, minChunkSize: 16);
+			var (chunkSize, chunkCount) = ComputeParallelPartition(count, minChunkSize: 16, maxChunks: processorCount * 2);
 
 			Parallel.For(0, chunkCount, chunkIndex =>
 			{
 				int start = chunkIndex * chunkSize;
-				int end = Math.Min(start + chunkSize, count);
-				for (int i = start; i < end; ++i)
-				{
-					newArray[i] = objectMapper(arrayOfRowStore[i]);
-				}//for
+				int len = Math.Min(chunkSize, count - start);
+				MapSpan(arrayOfRowStore.AsSpan(start, len), newArray.AsSpan(start, len), objectMapper);
 			});
 
 			return newArray;
 		}// ToMappedObjectArray<T>()
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		static (int ChunkSize, int ChunkCount) ComputeParallelPartition(int count, int processorCount, int minChunkSize)
+		static void MapSpan<T>(ReadOnlySpan<RowStore> src, Span<T> dst, Func<RowStore, T> objectMapper) where T : class
 		{
-			int maxChunks = processorCount * 2;
+			if (src.Length != dst.Length) ThrowLengthMismatch();
+
+			for (int i = 0; i < dst.Length; ++i)
+			{
+				dst[i] = objectMapper(src[i]);
+			}//for
+		}// MapSpan<T>()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static void ThrowLengthMismatch() => throw new InvalidOperationException();
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static (int ChunkSize, int ChunkCount) ComputeParallelPartition(int count, int minChunkSize, int maxChunks)
+		{
 			int chunkSize = Math.Max(minChunkSize, (count + maxChunks - 1) / maxChunks);
 			int chunkCount = (count + chunkSize - 1) / chunkSize;
 			return (chunkSize, chunkCount);
@@ -172,7 +189,7 @@ namespace SecurityDriven.TinyORM.Extensions
 			ArgumentNullException.ThrowIfNull(list);
 
 			int count = list.Count;
-			Type columnType = ResolveTvpColumnType(list, count);
+			Type columnType = TvpColumnTypeCache<T>.ColumnType ?? ResolveObjectTvpColumnType(list, count);
 
 			var dataTable = new DataTable(tvpName);
 			dataTable.Columns.Add(null, columnType);
@@ -220,34 +237,33 @@ namespace SecurityDriven.TinyORM.Extensions
 			return dataTable;
 		}// AsTVP<T>()
 
-		static Type ResolveTvpColumnType<T>(IReadOnlyList<T> list, int count)
+		static class TvpColumnTypeCache<T>
 		{
-			Type type = Nullable.GetUnderlyingType(typeof(T)) ?? typeof(T);
-			if (type == typeof(object))
-			{
-				for (int i = 0; i < count; ++i)
-				{
-					object item = list[i];
-					if (item != null && !object.ReferenceEquals(item, DBNull.Value))
-					{
-						type = item.GetType();
-						break;
-					}
-				}//for
+			public static readonly Type ColumnType = Resolve();
 
-				if (type == typeof(object))
+			static Type Resolve()
+			{
+				Type type = Nullable.GetUnderlyingType(typeof(T)) ?? typeof(T);
+				if (type == typeof(object)) return null;
+				return type.IsEnum ? Enum.GetUnderlyingType(type) : type;
+			}// Resolve()
+		}// class TvpColumnTypeCache<T>
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static Type ResolveObjectTvpColumnType<T>(IReadOnlyList<T> list, int count)
+		{
+			for (int i = 0; i < count; ++i)
+			{
+				object item = list[i];
+				if (item != null && !object.ReferenceEquals(item, DBNull.Value))
 				{
-					return typeof(string);
+					Type type = item.GetType();
+					return type.IsEnum ? Enum.GetUnderlyingType(type) : type;
 				}
-			}
+			}//for
 
-			if (type.IsEnum)
-			{
-				return Enum.GetUnderlyingType(type);
-			}
-
-			return type;
-		}// ResolveTvpColumnType<T>()
+			return typeof(string);
+		}// ResolveObjectTvpColumnType<T>()
 
 		#region Deconstructors
 		///<summary>Deconstructor.</summary>

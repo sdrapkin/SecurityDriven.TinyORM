@@ -842,10 +842,10 @@ namespace SecurityDriven.TinyORM.Tests
 		[TestMethod]
 		public async Task TestTVP()
 		{
-			const string typeName = "__GuidTable_Sanity";
+			string typeName = $"__GuidTable_Sanity_{Guid.NewGuid():N}";
 			try
 			{
-				await db.QueryAsync($"BEGIN TRY CREATE TYPE {typeName} AS TABLE (Id UNIQUEIDENTIFIER PRIMARY KEY CLUSTERED); END TRY BEGIN CATCH END CATCH");
+				await db.QueryAsync($"CREATE TYPE {typeName} AS TABLE (Id UNIQUEIDENTIFIER PRIMARY KEY CLUSTERED);");
 
 				const int COUNT = 3000;
 				var data = Enumerable.Range(0, COUNT).Select(_ => Guid.NewGuid()).ToArray();

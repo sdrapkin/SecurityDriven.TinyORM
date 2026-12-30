@@ -1,11 +1,11 @@
-﻿using System;
+﻿using Microsoft.Data.SqlClient;
+using System;
 using System.Collections.Generic;
 using System.Data;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Transactions;
-using Microsoft.Data.SqlClient;
 
 namespace SecurityDriven.TinyORM
 {
@@ -230,7 +230,7 @@ namespace SecurityDriven.TinyORM
 
 			try
 			{
-				await using var connLease = this.GetConnectionLease(ambientTransaction);
+				using var connLease = this.GetConnectionLease(ambientTransaction);
 				var conn = connLease.Connection;
 
 				if (conn.State != ConnectionState.Open)
@@ -244,7 +244,7 @@ namespace SecurityDriven.TinyORM
 					localTransaction = (SqlTransaction)await conn.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
 				}
 
-				await using (localTransaction)
+				using (localTransaction)
 				{
 					int offset = 0;
 					while (offset < queryBatchCount)
@@ -254,7 +254,7 @@ namespace SecurityDriven.TinyORM
 						int remaining = queryBatchCount - offset;
 						int currentBatchCount = ((long)remaining - effectiveBatchSize <= shortBatchSize) ? remaining : effectiveBatchSize;
 
-						await using var sqlBatch = new SqlBatch
+						using var sqlBatch = new SqlBatch
 						{
 							Connection = conn,
 							Transaction = localTransaction,
@@ -313,6 +313,7 @@ namespace SecurityDriven.TinyORM
 			[CallerLineNumber] int callerLineNumber = 0
 		) where TParamType : class
 		{
+			if (sql == null) ThrowArgumentNullException(nameof(sql));
 			if (commandTimeout.HasValue && commandTimeout.GetValueOrDefault() < 0)
 			{
 				ThrowArgumentOutOfRangeException(nameof(commandTimeout));
@@ -321,7 +322,7 @@ namespace SecurityDriven.TinyORM
 			var ambientTransaction = Transaction.Current;
 			try
 			{
-				await using var connLease = this.GetConnectionLease(ambientTransaction);
+				using var connLease = this.GetConnectionLease(ambientTransaction);
 				var conn = connLease.Connection;
 
 				if (conn.State != ConnectionState.Open)
@@ -335,14 +336,14 @@ namespace SecurityDriven.TinyORM
 					localTransaction = (SqlTransaction)await conn.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
 				}
 
-				await using (localTransaction)
+				using (localTransaction)
 				{
 					List<List<RowStore>> result;
-					await using (var comm = new SqlCommand(null, conn, localTransaction))
+					using (var comm = new SqlCommand(null, conn, localTransaction))
 					{
-						comm.Setup(sql, param, GetCallerIdentityBytes(), commandTimeout, sqlTextOnly, callerMemberName, callerFilePath, callerLineNumber);
+						comm.Setup(sql, param, sqlTextOnly ? null : GetCallerIdentityBytes(), commandTimeout, sqlTextOnly, callerMemberName, callerFilePath, callerLineNumber);
 
-						await using var reader = await comm.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken).ConfigureAwait(false);
+						using var reader = await comm.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken).ConfigureAwait(false);
 						result = new List<List<RowStore>>(4);
 						int resultSetId = 0;
 
@@ -381,6 +382,7 @@ namespace SecurityDriven.TinyORM
 			[CallerLineNumber] int callerLineNumber = 0
 		) where TParamType : class
 		{
+			if (sql == null) ThrowArgumentNullException(nameof(sql));
 			if (commandTimeout.HasValue && commandTimeout.GetValueOrDefault() < 0)
 			{
 				ThrowArgumentOutOfRangeException(nameof(commandTimeout));
@@ -389,7 +391,7 @@ namespace SecurityDriven.TinyORM
 			var ambientTransaction = Transaction.Current;
 			try
 			{
-				await using var connLease = this.GetConnectionLease(ambientTransaction);
+				using var connLease = this.GetConnectionLease(ambientTransaction);
 				var conn = connLease.Connection;
 
 				if (conn.State != ConnectionState.Open)
@@ -403,14 +405,14 @@ namespace SecurityDriven.TinyORM
 					localTransaction = (SqlTransaction)await conn.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
 				}
 
-				await using (localTransaction)
+				using (localTransaction)
 				{
 					List<RowStore> result;
-					await using (var comm = new SqlCommand(null, conn, localTransaction))
+					using (var comm = new SqlCommand(null, conn, localTransaction))
 					{
-						comm.Setup(sql, param, GetCallerIdentityBytes(), commandTimeout, sqlTextOnly, callerMemberName, callerFilePath, callerLineNumber);
+						comm.Setup(sql, param, sqlTextOnly ? null : GetCallerIdentityBytes(), commandTimeout, sqlTextOnly, callerMemberName, callerFilePath, callerLineNumber);
 
-						await using var reader = await comm.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken).ConfigureAwait(false);
+						using var reader = await comm.ExecuteReaderAsync(CommandBehavior.SequentialAccess | CommandBehavior.SingleResult, cancellationToken).ConfigureAwait(false);
 						if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
 						{
 							result = new List<RowStore>(0);
@@ -459,6 +461,7 @@ namespace SecurityDriven.TinyORM
 			[CallerLineNumber] int callerLineNumber = 0
 		) where TParamType : class where T : class, new()
 		{
+			if (sql == null) ThrowArgumentNullException(nameof(sql));
 			if (commandTimeout.HasValue && commandTimeout.GetValueOrDefault() < 0)
 			{
 				ThrowArgumentOutOfRangeException(nameof(commandTimeout));
@@ -467,7 +470,7 @@ namespace SecurityDriven.TinyORM
 			var ambientTransaction = Transaction.Current;
 			try
 			{
-				await using var connLease = this.GetConnectionLease(ambientTransaction);
+				using var connLease = this.GetConnectionLease(ambientTransaction);
 				var conn = connLease.Connection;
 
 				if (conn.State != ConnectionState.Open)
@@ -481,14 +484,14 @@ namespace SecurityDriven.TinyORM
 					localTransaction = (SqlTransaction)await conn.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
 				}
 
-				await using (localTransaction)
+				using (localTransaction)
 				{
 					List<T> result;
-					await using (var comm = new SqlCommand(null, conn, localTransaction))
+					using (var comm = new SqlCommand(null, conn, localTransaction))
 					{
-						comm.Setup(sql, param, GetCallerIdentityBytes(), commandTimeout, sqlTextOnly, callerMemberName, callerFilePath, callerLineNumber);
+						comm.Setup(sql, param, sqlTextOnly ? null : GetCallerIdentityBytes(), commandTimeout, sqlTextOnly, callerMemberName, callerFilePath, callerLineNumber);
 
-						await using var reader = await comm.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken).ConfigureAwait(false);
+						using var reader = await comm.ExecuteReaderAsync(CommandBehavior.SequentialAccess | CommandBehavior.SingleResult, cancellationToken).ConfigureAwait(false);
 						if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
 						{
 							result = new List<T>(0);
@@ -643,7 +646,7 @@ namespace SecurityDriven.TinyORM
 
 			try
 			{
-				await using var connLease = this.GetConnectionLease(activeTransaction);
+				using var connLease = this.GetConnectionLease(activeTransaction);
 				var conn = connLease.Connection;
 
 				if (conn.State != ConnectionState.Open)
@@ -712,6 +715,7 @@ namespace SecurityDriven.TinyORM
 			[CallerLineNumber] int callerLineNumber = 0
 			) where TParamType : class
 		{
+			if (sql == null) ThrowArgumentNullException(nameof(sql));
 			if (actionAsync == null) ThrowArgumentNullException(nameof(actionAsync));
 			if (commandTimeout.HasValue && commandTimeout.GetValueOrDefault() < 0)
 			{
@@ -721,7 +725,7 @@ namespace SecurityDriven.TinyORM
 			var ambientTransaction = Transaction.Current;
 			try
 			{
-				await using var connLease = this.GetConnectionLease(ambientTransaction);
+				using var connLease = this.GetConnectionLease(ambientTransaction);
 				var conn = connLease.Connection;
 
 				if (conn.State != ConnectionState.Open)
@@ -735,15 +739,18 @@ namespace SecurityDriven.TinyORM
 					localTransaction = (SqlTransaction)await conn.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
 				}
 
-				await using (localTransaction)
+				using (localTransaction)
 				{
 					bool result;
-					await using (var comm = new SqlCommand(null, conn, localTransaction))
+					using (var comm = new SqlCommand(null, conn, localTransaction))
 					{
-						comm.Setup(sql, param, GetCallerIdentityBytes(), commandTimeout, sqlTextOnly, callerMemberName, callerFilePath, callerLineNumber);
+						comm.Setup(sql, param, sqlTextOnly ? null : GetCallerIdentityBytes(), commandTimeout, sqlTextOnly, callerMemberName, callerFilePath, callerLineNumber);
 
-						await using var reader = await comm.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken).ConfigureAwait(false);
-						result = await actionAsync(reader, cancellationToken).ConfigureAwait(false);
+						var reader = await comm.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken).ConfigureAwait(false);
+						await using (reader.ConfigureAwait(false))
+						{
+							result = await actionAsync(reader, cancellationToken).ConfigureAwait(false);
+						}
 					}// comm
 
 					if (localTransaction != null)
@@ -779,7 +786,7 @@ namespace SecurityDriven.TinyORM
 
 		#region BatchSize
 		const int DEFAULT_BATCH_SIZE = 50;
-		int batchSize = DEFAULT_BATCH_SIZE;
+		volatile int batchSize = DEFAULT_BATCH_SIZE;
 		public int BatchSize
 		{
 			[MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -24,7 +24,7 @@ namespace SecurityDriven.TinyORM
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public bool TryIncrementUseCount()
 		{
-			int current = Volatile.Read(ref this.refCount);
+			int current = this.refCount;
 			while (current > 0)
 			{
 				int previous = Interlocked.CompareExchange(ref this.refCount, current + 1, current);

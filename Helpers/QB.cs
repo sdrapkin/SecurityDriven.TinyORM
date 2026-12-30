@@ -9,6 +9,7 @@ using System.Text;
 
 namespace SecurityDriven.TinyORM.Helpers
 {
+	using System.Diagnostics.CodeAnalysis;
 	using Utils;
 
 	/// <summary>QueryBuilder.</summary>
@@ -669,21 +670,26 @@ namespace SecurityDriven.TinyORM.Helpers
 		#endregion
 
 		#region Throw helpers
+		[DoesNotReturn]
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void ThrowArgumentNullException(string paramName) => throw new ArgumentNullException(paramName);
 
+		[DoesNotReturn]
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void ThrowMissingIdPropertyException() =>
 			throw new ArgumentException(@"""whereSql"" is empty and object does not contain ""Id"" property.");
 
+		[DoesNotReturn]
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void ThrowNoIncludedPropertiesException(string paramName) =>
 			throw new ArgumentException($"{paramName} predicate is false for all property names.", paramName);
 
+		[DoesNotReturn]
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void ThrowAllPropertiesExcludedException(string paramName) =>
 			throw new ArgumentException($"{paramName} predicate is true for all property names.", paramName);
 
+		[DoesNotReturn]
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void ThrowNoPropertiesException(Type type) =>
 			throw new ArgumentException($"Type [{type}] has no readable properties.");

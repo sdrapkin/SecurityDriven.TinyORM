@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Transactions;
@@ -301,10 +302,12 @@ namespace SecurityDriven.TinyORM
 			}
 		}// SubscribeToTransactionCompleted()
 
+		[DoesNotReturn]
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void Throw_ConnectionAlreadyBoundException() =>
 			throw new InvalidOperationException("A different SqlConnection is already bound to this DbContext in the current ambient transaction.");
 
+		[DoesNotReturn]
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void Throw_TransactionCompletedException(Transaction transaction)
 		{
@@ -321,6 +324,7 @@ namespace SecurityDriven.TinyORM
 			Throw_TransactionNotActiveException(status);
 		}// Throw_TransactionCompletedException()
 
+		[DoesNotReturn]
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void Throw_TransactionNotActiveException(TransactionStatus transactionStatus)
 		{

@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 
 namespace SecurityDriven.TinyORM
 {
+	using System.Diagnostics.CodeAnalysis;
 	using Utils;
 	using NameValueTypeTuple = ValueTuple<string, Dictionary<string, (object, Type)>>;
 
@@ -162,6 +163,7 @@ namespace SecurityDriven.TinyORM
 			return this;
 		}// AppendSpan()
 
+		[DoesNotReturn]
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void ThrowArgumentNullException(string paramName) => throw new ArgumentNullException(paramName);
 	}// class QueryBatch

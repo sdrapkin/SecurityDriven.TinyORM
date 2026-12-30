@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 
 namespace SecurityDriven.TinyORM.Extensions
@@ -22,6 +23,7 @@ namespace SecurityDriven.TinyORM.Extensions
 			public static extern ref T[] GetItems(List<T> list);
 		}// class ListItemsAccessor<T>
 
+		[DoesNotReturn]
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void ThrowArgumentNullException(string paramName) => throw new ArgumentNullException(paramName);
 	}// class Extensions

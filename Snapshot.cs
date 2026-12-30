@@ -71,8 +71,8 @@ namespace SecurityDriven.TinyORM
 			return CreateFromDuplicateColumnRowStore(rowValues, fieldMap);
 		}// Create(RowStore)
 
-		[MethodImpl(MethodImplOptions.NoInlining)]
 		[DoesNotReturn]
+		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void ThrowIndexOutOfRangeException() => throw new IndexOutOfRangeException();
 
 		[MethodImpl(MethodImplOptions.NoInlining)]

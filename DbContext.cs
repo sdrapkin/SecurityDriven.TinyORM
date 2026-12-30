@@ -11,6 +11,7 @@ using System.Transactions;
 namespace SecurityDriven.TinyORM
 {
 	using Extensions;
+	using System.Diagnostics.CodeAnalysis;
 	using Utils;
 
 	public sealed class DbContext
@@ -912,6 +913,7 @@ namespace SecurityDriven.TinyORM
 		}// BatchSize
 		#endregion
 
+		[DoesNotReturn]
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void ThrowArgumentOutOfRangeException(string paramName) => throw new ArgumentOutOfRangeException(paramName);
 	}// class DbContext

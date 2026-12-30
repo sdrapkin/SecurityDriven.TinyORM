@@ -93,9 +93,7 @@ namespace SecurityDriven.TinyORM
 		{
 			for (int i = 0; i < cachedNames.Length; ++i)
 			{
-				string colName = reader.GetName(i);
-				string cachedName = cachedNames[i];
-				if (!object.ReferenceEquals(cachedName, colName) && !string.Equals(cachedName, colName, StringComparison.Ordinal))
+				if (!string.Equals(cachedNames[i], reader.GetName(i)))
 				{
 					return false;
 				}
@@ -286,35 +284,35 @@ namespace SecurityDriven.TinyORM
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		static DateOnly ConvertToDateOnly(object value) =>
-			value is DateOnly d ? d : DateOnly.FromDateTime((DateTime)value);
+			value is DateTime dt ? DateOnly.FromDateTime(dt) : (DateOnly)value;
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		static TimeOnly ConvertToTimeOnly(object value) =>
-			value is TimeOnly t ? t : TimeOnly.FromTimeSpan((TimeSpan)value);
+			value is TimeSpan ts ? TimeOnly.FromTimeSpan(ts) : (TimeOnly)value;
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		static char ConvertToChar(object value) =>
-			value is char c ? c : (value is string s ? (s.Length > 0 ? s[0] : '\0') : (char)value);
+			value is string s ? (s.Length > 0 ? s[0] : '\0') : (char)value;
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		static SqlJson ConvertToSqlJson(object value) =>
-			value is SqlJson sj ? sj : (value is string s ? new SqlJson(s) : (SqlJson)value);
+			value is string s ? new SqlJson(s) : (SqlJson)value;
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		static JsonDocument ConvertToJsonDocument(object value) =>
-			value is JsonDocument jd ? jd : (value is string s ? JsonDocument.Parse(s) : (JsonDocument)value);
+			value is string s ? JsonDocument.Parse(s) : (JsonDocument)value;
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		static SqlXml ConvertToSqlXml(object value) =>
-			value is SqlXml sx ? sx : (value is string s ? new SqlXml(XmlReader.Create(new StringReader(s))) : (SqlXml)value);
+			value is string s ? new SqlXml(XmlReader.Create(new StringReader(s))) : (SqlXml)value;
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		static SqlBytes ConvertToSqlBytes(object value) =>
-			value is SqlBytes sb ? sb : (value is byte[] b ? new SqlBytes(b) : (SqlBytes)value);
+			value is byte[] b ? new SqlBytes(b) : (SqlBytes)value;
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		static SqlChars ConvertToSqlChars(object value) =>
-			value is SqlChars sc ? sc : (value is string s ? new SqlChars(s.ToCharArray()) : (value is char[] c ? new SqlChars(c) : (SqlChars)value));
+			value is string s ? new SqlChars(s.ToCharArray()) : (value is char[] c ? new SqlChars(c) : (SqlChars)value);
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public static Dictionary<string, PropertyInfo> GetSettableProperties<T>() where T : class =>
@@ -481,7 +479,7 @@ namespace SecurityDriven.TinyORM
 
 				for (int i = 0; i < a.Length; ++i)
 				{
-					if (!object.ReferenceEquals(a[i], b[i]) && !string.Equals(a[i], b[i], StringComparison.Ordinal))
+					if (!string.Equals(a[i], b[i]))
 					{
 						return false;
 					}
@@ -515,11 +513,11 @@ namespace SecurityDriven.TinyORM
 			var entityLocal = il.DeclareLocal(targetType);
 
 			il.Emit(OpCodes.Newobj, ctor);
-			il.Emit(OpCodes.Stloc, entityLocal);
+			EmitStloc(il, entityLocal);
 
 			EmitAssignments<T>(il, entityLocal, fieldNames, firstColumnOnly);
 
-			il.Emit(OpCodes.Ldloc, entityLocal);
+			EmitLdloc(il, entityLocal);
 			il.Emit(OpCodes.Ret);
 
 			return dm.CreateDelegate<Func<object[], T>>();
@@ -570,7 +568,7 @@ namespace SecurityDriven.TinyORM
 
 			var dbNullLocal = il.DeclareLocal(ILGen.ObjectType);
 			il.Emit(OpCodes.Ldsfld, ILGen.DbNullValueField);
-			il.Emit(OpCodes.Stloc, dbNullLocal);
+			EmitStloc(il, dbNullLocal);
 
 			LocalBuilder objLocal = null;
 			Dictionary<Type, LocalBuilder> defaultLocals = null;
@@ -601,7 +599,7 @@ namespace SecurityDriven.TinyORM
 		{
 			// Push target entity
 			if (entityLocal != null)
-				il.Emit(OpCodes.Ldloc, entityLocal);
+				EmitLdloc(il, entityLocal);
 			else
 				il.Emit(OpCodes.Ldarg_1);
 
@@ -613,7 +611,7 @@ namespace SecurityDriven.TinyORM
 				ILGen.EmitLdcI4(il, ordinal);
 				il.Emit(OpCodes.Ldelem_Ref);
 				il.Emit(OpCodes.Dup);
-				il.Emit(OpCodes.Ldloc, dbNullLocal);
+				EmitLdloc(il, dbNullLocal);
 				il.Emit(OpCodes.Bne_Un_S, setLabel);
 				il.Emit(OpCodes.Pop);
 				il.Emit(OpCodes.Ldnull);
@@ -632,7 +630,7 @@ namespace SecurityDriven.TinyORM
 				ILGen.EmitLdcI4(il, ordinal);
 				il.Emit(OpCodes.Ldelem_Ref);
 				il.Emit(OpCodes.Dup);
-				il.Emit(OpCodes.Ldloc, dbNullLocal);
+				EmitLdloc(il, dbNullLocal);
 				il.Emit(OpCodes.Beq_S, isNullLabel);
 
 				EmitConvertNonNullObject(il, propType);
@@ -653,18 +651,18 @@ namespace SecurityDriven.TinyORM
 			il.Emit(OpCodes.Ldarg_0);
 			ILGen.EmitLdcI4(il, ordinal);
 			il.Emit(OpCodes.Ldelem_Ref);
-			il.Emit(OpCodes.Stloc, objLocal);
+			EmitStloc(il, objLocal);
 
 			// if (val == null || ReferenceEquals(val, DBNull.Value)) goto isNullLabel
-			il.Emit(OpCodes.Ldloc, objLocal);
+			EmitLdloc(il, objLocal);
 			il.Emit(OpCodes.Brfalse_S, isNullLabel);
 
-			il.Emit(OpCodes.Ldloc, objLocal);
-			il.Emit(OpCodes.Ldloc, dbNullLocal);
+			EmitLdloc(il, objLocal);
+			EmitLdloc(il, dbNullLocal);
 			il.Emit(OpCodes.Beq_S, isNullLabel);
 
 			// Non-null conversion
-			il.Emit(OpCodes.Ldloc, objLocal);
+			EmitLdloc(il, objLocal);
 			EmitConvertNonNullObject(il, propType);
 			il.Emit(OpCodes.Br_S, setLabel);
 
@@ -715,6 +713,38 @@ namespace SecurityDriven.TinyORM
 				il.Emit(OpCodes.Newobj, nullableCtor);
 			}
 		}// EmitConvertNonNullObject()
+
+		static void EmitLdloc(ILGenerator il, LocalBuilder local)
+		{
+			int idx = local.LocalIndex;
+			switch (idx)
+			{
+				case 0: il.Emit(OpCodes.Ldloc_0); break;
+				case 1: il.Emit(OpCodes.Ldloc_1); break;
+				case 2: il.Emit(OpCodes.Ldloc_2); break;
+				case 3: il.Emit(OpCodes.Ldloc_3); break;
+				default:
+					if (idx <= 255) il.Emit(OpCodes.Ldloc_S, (byte)idx);
+					else il.Emit(OpCodes.Ldloc, local);
+					break;
+			}
+		}// EmitLdloc()
+
+		static void EmitStloc(ILGenerator il, LocalBuilder local)
+		{
+			int idx = local.LocalIndex;
+			switch (idx)
+			{
+				case 0: il.Emit(OpCodes.Stloc_0); break;
+				case 1: il.Emit(OpCodes.Stloc_1); break;
+				case 2: il.Emit(OpCodes.Stloc_2); break;
+				case 3: il.Emit(OpCodes.Stloc_3); break;
+				default:
+					if (idx <= 255) il.Emit(OpCodes.Stloc_S, (byte)idx);
+					else il.Emit(OpCodes.Stloc, local);
+					break;
+			}
+		}// EmitStloc()
 		#endregion
 	}// class RowValuesMaterializer
 	#endregion

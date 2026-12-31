@@ -7,19 +7,11 @@ using System.Runtime.CompilerServices;
 
 namespace SecurityDriven.TinyORM.Utils
 {
-	internal readonly struct PropertyGetter<T> where T : class
+	internal readonly struct PropertyGetter<T>(string name, Type propertyType, Func<T, object> getter) where T : class
 	{
-		public readonly string Name;
-		public readonly Type PropertyType;
-		public readonly Func<T, object> Getter;
-
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public PropertyGetter(string name, Type propertyType, Func<T, object> getter)
-		{
-			this.Name = name;
-			this.PropertyType = propertyType;
-			this.Getter = getter;
-		}//ctor
+		public readonly string Name = name;
+		public readonly Type PropertyType = propertyType;
+		public readonly Func<T, object> Getter = getter;
 	}// struct PropertyGetter<T>
 
 	public static class ReflectionHelper_Shared
@@ -112,6 +104,7 @@ namespace SecurityDriven.TinyORM.Utils
 			var result = new PropertyGetter<T>[count];
 			var paramType = typeof(T);
 			bool needsCast = type != paramType;
+			bool isValueType = type.IsValueType;
 			bool hasPrefix = !string.IsNullOrEmpty(prefix);
 
 			for (int i = 0; i < count; ++i)
@@ -127,9 +120,8 @@ namespace SecurityDriven.TinyORM.Utils
 					skipVisibility: true);
 
 				var il = dm.GetILGenerator();
-				il.Emit(OpCodes.Ldarg_0);
-				if (needsCast) il.Emit(OpCodes.Castclass, type);
-				ILGen.EmitInstanceCall(il, getMethod, targetKnownNonNull: true);
+				EmitLoadGetterTarget(il, type, needsCast, isValueType);
+				ILGen.EmitInstanceCall(il, getMethod, targetKnownNonNull: isValueType);
 				if (p.PropertyType.IsValueType) il.Emit(OpCodes.Box, p.PropertyType);
 				il.Emit(OpCodes.Ret);
 
@@ -149,6 +141,7 @@ namespace SecurityDriven.TinyORM.Utils
 
 			var paramType = typeof(T);
 			bool needsCast = type != paramType;
+			bool isValueType = type.IsValueType;
 			bool hasPrefix = !string.IsNullOrEmpty(prefix);
 
 			for (int i = 0; i < count; ++i)
@@ -164,9 +157,8 @@ namespace SecurityDriven.TinyORM.Utils
 					skipVisibility: true);
 
 				var il = dm.GetILGenerator();
-				il.Emit(OpCodes.Ldarg_0);
-				if (needsCast) il.Emit(OpCodes.Castclass, type);
-				ILGen.EmitInstanceCall(il, getMethod, targetKnownNonNull: true);
+				EmitLoadGetterTarget(il, type, needsCast, isValueType);
+				ILGen.EmitInstanceCall(il, getMethod, targetKnownNonNull: isValueType);
 				if (p.PropertyType.IsValueType) il.Emit(OpCodes.Box, p.PropertyType);
 				il.Emit(OpCodes.Ldtoken, p.PropertyType);
 				il.Emit(OpCodes.Call, ILGen.GetTypeFromHandleMethod);
@@ -180,6 +172,23 @@ namespace SecurityDriven.TinyORM.Utils
 			return dictionary;
 		}// GetPropertyGetters<T>()
 
+		static void EmitLoadGetterTarget(ILGenerator il, Type type, bool needsCast, bool isValueType)
+		{
+			if (needsCast && isValueType)
+			{
+				il.DeclareLocal(type); // local 0
+				il.Emit(OpCodes.Ldarg_0);
+				il.Emit(OpCodes.Unbox_Any, type);
+				il.Emit(OpCodes.Stloc_0);
+				il.Emit(OpCodes.Ldloca_S, (byte)0);
+			}
+			else
+			{
+				il.Emit(OpCodes.Ldarg_0);
+				if (needsCast) il.Emit(OpCodes.Castclass, type);
+			}
+		}// EmitLoadGetterTarget()
+
 		internal static Dictionary<string, Action<T, object>> GetPropertySetters<T>(Type type) where T : class
 		{
 			var props = GetDistinctProperties(type, forSetter: true);
@@ -189,6 +198,7 @@ namespace SecurityDriven.TinyORM.Utils
 
 			var paramType = typeof(T);
 			bool needsCast = type != paramType;
+			bool isValueType = type.IsValueType;
 
 			for (int i = 0; i < count; ++i)
 			{
@@ -207,7 +217,7 @@ namespace SecurityDriven.TinyORM.Utils
 				var setLabel = il.DefineLabel();
 
 				il.Emit(OpCodes.Ldarg_0);
-				if (needsCast) il.Emit(OpCodes.Castclass, type);
+				if (needsCast) il.Emit(isValueType ? OpCodes.Unbox : OpCodes.Castclass, type);
 
 				if (propertyType == ILGen.ObjectType)
 				{
@@ -243,21 +253,12 @@ namespace SecurityDriven.TinyORM.Utils
 					il.Emit(OpCodes.Beq_S, isNullLabel);
 
 					var nullableUnderlying = Nullable.GetUnderlyingType(propertyType);
+					var coreType = nullableUnderlying ?? propertyType;
 					il.Emit(OpCodes.Ldarg_1);
-
+					il.Emit(OpCodes.Unbox_Any, coreType.IsEnum ? Enum.GetUnderlyingType(coreType) : coreType);
 					if (nullableUnderlying != null)
 					{
-						var unboxType = nullableUnderlying.IsEnum ? Enum.GetUnderlyingType(nullableUnderlying) : nullableUnderlying;
-						il.Emit(OpCodes.Unbox_Any, unboxType);
 						il.Emit(OpCodes.Newobj, propertyType.GetConstructor([nullableUnderlying]));
-					}
-					else if (propertyType.IsEnum)
-					{
-						il.Emit(OpCodes.Unbox_Any, Enum.GetUnderlyingType(propertyType));
-					}
-					else
-					{
-						il.Emit(OpCodes.Unbox_Any, propertyType);
 					}
 
 					il.Emit(OpCodes.Br_S, setLabel);
@@ -268,7 +269,7 @@ namespace SecurityDriven.TinyORM.Utils
 				}
 
 				il.MarkLabel(setLabel);
-				ILGen.EmitInstanceCall(il, setMethod, targetKnownNonNull: false);
+				ILGen.EmitInstanceCall(il, setMethod, targetKnownNonNull: isValueType);
 				il.Emit(OpCodes.Ret);
 
 				dictionary.Add(p.Name, dm.CreateDelegate<Action<T, object>>());
@@ -285,7 +286,8 @@ namespace SecurityDriven.TinyORM.Utils
 			int sourceLength = source.Length;
 			if (sourceLength == 0) return Array.Empty<PropertyInfo>();
 
-			bool canHaveShadowedBaseProperties = type.BaseType != null && type.BaseType != ILGen.ObjectType;
+			var baseType = type.BaseType;
+			bool canHaveShadowedBaseProperties = baseType != null && baseType != ILGen.ObjectType && baseType != typeof(ValueType);
 			var result = new PropertyInfo[sourceLength];
 			int count = 0;
 
@@ -294,7 +296,7 @@ namespace SecurityDriven.TinyORM.Utils
 				for (int i = 0; i < sourceLength; ++i)
 				{
 					var p = source[i];
-					if (IsBindableProperty(p, forSetter))
+					if (TryResolveBindableProperty(type, ref p, forSetter))
 					{
 						result[count++] = p;
 					}
@@ -306,7 +308,7 @@ namespace SecurityDriven.TinyORM.Utils
 				for (int i = 0; i < sourceLength; ++i)
 				{
 					var p = source[i];
-					if (!IsBindableProperty(p, forSetter)) continue;
+					if (p.Name.Contains('.') || p.GetIndexParameters().Length != 0) continue;
 
 					if (nameToIndex.TryGetValue(p.Name, out int existingIndex))
 					{
@@ -321,6 +323,17 @@ namespace SecurityDriven.TinyORM.Utils
 						result[count++] = p;
 					}
 				}//for
+
+				int writeIndex = 0;
+				for (int i = 0; i < count; ++i)
+				{
+					var p = result[i];
+					if (TryResolveBindableProperty(type, ref p, forSetter))
+					{
+						result[writeIndex++] = p;
+					}
+				}//for
+				count = writeIndex;
 			}
 
 			if (count == 0) return Array.Empty<PropertyInfo>();
@@ -328,18 +341,128 @@ namespace SecurityDriven.TinyORM.Utils
 			return result;
 		}// GetDistinctProperties()
 
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		static bool IsBindableProperty(PropertyInfo p, bool forSetter)
+		static bool TryResolveBindableProperty(Type reflectedType, ref PropertyInfo p, bool forSetter)
 		{
-			if (forSetter)
+			var propertyType = p.PropertyType;
+			if (propertyType.IsByRef || propertyType.IsByRefLike || propertyType.IsPointer || propertyType.IsFunctionPointer) return false;
+			if (p.Name.Contains('.') || p.GetIndexParameters().Length != 0) return false;
+
+			var target = p;
+			var declaringType = p.DeclaringType;
+			MethodInfo accessor = forSetter ? target.GetSetMethod(nonPublic: true) : target.GetGetMethod(nonPublic: true);
+
+			if (accessor == null && declaringType != null && declaringType != reflectedType)
 			{
-				var setMethod = p.GetSetMethod(nonPublic: true);
-				return setMethod != null && setMethod.GetParameters().Length == 1;
+				var declaringProp = declaringType.GetProperty(
+					p.Name,
+					propertyBindingFlags | BindingFlags.DeclaredOnly,
+					binder: null,
+					returnType: propertyType,
+					types: Type.EmptyTypes,
+					modifiers: null);
+
+				if (declaringProp != null)
+				{
+					target = declaringProp;
+					accessor = forSetter ? target.GetSetMethod(nonPublic: true) : target.GetGetMethod(nonPublic: true);
+				}
 			}
 
-			var getMethod = p.GetGetMethod(nonPublic: true);
-			return getMethod != null && getMethod.GetParameters().Length == 0;
-		}// IsBindableProperty()
+			if (accessor == null && declaringType != null)
+			{
+				var otherAccessor = forSetter ? target.GetGetMethod(nonPublic: true) : target.GetSetMethod(nonPublic: true);
+				if (otherAccessor != null && otherAccessor.IsVirtual && (otherAccessor.Attributes & MethodAttributes.NewSlot) == 0)
+				{
+					var otherBaseDef = otherAccessor.GetBaseDefinition();
+					var stopType = otherBaseDef.DeclaringType;
+					if (stopType != null)
+					{
+						var stopProp = stopType.GetProperty(
+							p.Name,
+							propertyBindingFlags | BindingFlags.DeclaredOnly,
+							binder: null,
+							returnType: propertyType,
+							types: Type.EmptyTypes,
+							modifiers: null);
+
+						var stopAccessor = stopProp == null
+							? null
+							: (forSetter ? stopProp.GetSetMethod(nonPublic: true) : stopProp.GetGetMethod(nonPublic: true));
+
+						if (stopAccessor != null)
+						{
+							if (stopAccessor.IsVirtual)
+							{
+								var stopAccessorBaseDef = stopAccessor.GetBaseDefinition();
+								for (var cur = declaringType.BaseType; cur != null && stopType.IsAssignableFrom(cur); cur = cur.BaseType)
+								{
+									if (cur == stopType)
+									{
+										target = stopProp;
+										accessor = stopAccessor;
+										break;
+									}
+
+									var baseProp = cur.GetProperty(
+										p.Name,
+										propertyBindingFlags | BindingFlags.DeclaredOnly,
+										binder: null,
+										returnType: propertyType,
+										types: Type.EmptyTypes,
+										modifiers: null);
+
+									if (baseProp == null) continue;
+
+									var baseAccessor = forSetter ? baseProp.GetSetMethod(nonPublic: true) : baseProp.GetGetMethod(nonPublic: true);
+									if (baseAccessor != null
+										&& baseAccessor.IsVirtual
+										&& (baseAccessor.Attributes & MethodAttributes.NewSlot) == 0
+										&& baseAccessor.GetBaseDefinition() == stopAccessorBaseDef)
+									{
+										target = baseProp;
+										accessor = baseAccessor;
+										break;
+									}
+								}//for
+							}
+							else
+							{
+								target = stopProp;
+								accessor = stopAccessor;
+							}
+						}
+					}
+				}
+			}
+
+			if (accessor == null) return false;
+
+			int expectedParamCount = forSetter ? 1 : 0;
+			if (accessor.GetParameters().Length != expectedParamCount) return false;
+
+			if (!forSetter && IsRecordEqualityContract(target, accessor)) return false;
+
+			p = target;
+			return true;
+		}// TryResolveBindableProperty()
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static bool IsRecordEqualityContract(PropertyInfo p, MethodInfo getMethod)
+		{
+			if (p.Name != "EqualityContract" || p.PropertyType != typeof(Type) || getMethod.IsPublic || p.GetSetMethod(nonPublic: true) != null)
+			{
+				return false;
+			}
+
+			if (getMethod.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false)
+				|| p.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false))
+			{
+				return true;
+			}
+
+			var baseDef = getMethod.GetBaseDefinition();
+			return baseDef != getMethod && baseDef.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false);
+		}// IsRecordEqualityContract()
 
 		static Func<T, Dictionary<string, (object, Type)>> CreateObjectToDictionaryDelegate<T>(string prefix) where T : class
 		{

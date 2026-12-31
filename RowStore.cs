@@ -22,14 +22,18 @@ namespace SecurityDriven.TinyORM
 			get
 			{
 				var rowValues = this.RowValues;
-				return (ResultSetSchema)rowValues[rowValues.Length - 1];
+				return rowValues != null ? (ResultSetSchema)rowValues[rowValues.Length - 1] : null;
 			}
 		}// Schema
 
 		public readonly IEnumerable<string> Keys
 		{
 			[MethodImpl(MethodImplOptions.AggressiveInlining)]
-			get { return this.Schema.FieldNames; }
+			get
+			{
+				var rowValues = this.RowValues;
+				return rowValues != null ? ((ResultSetSchema)rowValues[rowValues.Length - 1]).FieldNames : Array.Empty<string>();
+			}
 		}// Keys
 
 		public readonly IEnumerable<object> Values
@@ -54,7 +58,7 @@ namespace SecurityDriven.TinyORM
 			get
 			{
 				var rowValues = this.RowValues;
-				if ((uint)i >= (uint)(rowValues.Length - 1)) ThrowIndexOutOfRangeException();
+				if (rowValues == null || (uint)i >= (uint)(rowValues.Length - 1)) ThrowIndexOutOfRangeException();
 				var result = rowValues[i];
 				return object.ReferenceEquals(result, DBNull.Value) ? null : result;
 			}
@@ -66,6 +70,11 @@ namespace SecurityDriven.TinyORM
 			get
 			{
 				var rowValues = this.RowValues;
+				if (rowValues == null)
+				{
+					ArgumentNullException.ThrowIfNull(key);
+					return NotFound;
+				}
 				if (!((ResultSetSchema)rowValues[rowValues.Length - 1]).FieldMap.TryGetValue(key, out var index))
 				{
 					return NotFound;
@@ -77,6 +86,11 @@ namespace SecurityDriven.TinyORM
 			set
 			{
 				var rowValues = this.RowValues;
+				if (rowValues == null)
+				{
+					ArgumentNullException.ThrowIfNull(key);
+					ThrowColumnNotFoundException(key);
+				}
 				if (!((ResultSetSchema)rowValues[rowValues.Length - 1]).FieldMap.TryGetValue(key, out var index))
 				{
 					ThrowColumnNotFoundException(key);
@@ -112,12 +126,27 @@ namespace SecurityDriven.TinyORM
 		public static bool operator !=(in RowStore rs1, in RowStore rs2) => !object.ReferenceEquals(rs1.RowValues, rs2.RowValues);
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public readonly bool ContainsKey(string key) => this.Schema.FieldMap.ContainsKey(key);
+		public readonly bool ContainsKey(string key)
+		{
+			var rowValues = this.RowValues;
+			if (rowValues == null)
+			{
+				ArgumentNullException.ThrowIfNull(key);
+				return false;
+			}
+			return ((ResultSetSchema)rowValues[rowValues.Length - 1]).FieldMap.ContainsKey(key);
+		}// ContainsKey()
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public readonly bool TryGetValue(string key, out object value)
 		{
 			var rowValues = this.RowValues;
+			if (rowValues == null)
+			{
+				ArgumentNullException.ThrowIfNull(key);
+				value = NotFound;
+				return false;
+			}
 			if (!((ResultSetSchema)rowValues[rowValues.Length - 1]).FieldMap.TryGetValue(key, out var index))
 			{
 				value = NotFound;
@@ -200,7 +229,7 @@ namespace SecurityDriven.TinyORM
 		}// ToCheckedObject<T>(Func<T>)
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
-		readonly T ToCheckedObjectSlow<T>(object[] rowValues, ResultSetSchema schema, RowValuesPlan<T> plan, string[] optionalProperties) where T : class, new()
+		static T ToCheckedObjectSlow<T>(object[] rowValues, ResultSetSchema schema, RowValuesPlan<T> plan, string[] optionalProperties) where T : class, new()
 		{
 			var missingProperties = plan.GetMissingProperties(schema);
 			if (missingProperties.Length > 0)
@@ -212,7 +241,7 @@ namespace SecurityDriven.TinyORM
 		}// ToCheckedObjectSlow<T>()
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
-		readonly T ToCheckedObjectSlow<T>(object[] rowValues, ResultSetSchema schema, RowValuesPlan<T> plan, Func<T> objectFactory, string[] optionalProperties) where T : class
+		static T ToCheckedObjectSlow<T>(object[] rowValues, ResultSetSchema schema, RowValuesPlan<T> plan, Func<T> objectFactory, string[] optionalProperties) where T : class
 		{
 			var missingProperties = plan.GetMissingProperties(schema);
 			if (missingProperties.Length > 0)
@@ -361,7 +390,7 @@ namespace SecurityDriven.TinyORM
 	public sealed class FieldNotFound
 	{
 		internal FieldNotFound() { }
-		[System.Diagnostics.CodeAnalysis.SuppressMessage("Microsoft.Design", "CA1065:DoNotRaiseExceptionsInUnexpectedLocations")]
+		[SuppressMessage("Microsoft.Design", "CA1065:DoNotRaiseExceptionsInUnexpectedLocations")]
 		public sealed override string ToString() => throw new NotImplementedException(@"Field not found. Use ""obj is FieldNotFound"" instead of .ToString().");
 	}// class FieldNotFound
 	#endregion

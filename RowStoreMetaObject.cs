@@ -10,13 +10,11 @@ using System.Threading;
 namespace SecurityDriven.TinyORM
 {
 	// Per-call-site inline schema caching for dynamic RowStore access
-	sealed class RowStoreMetaObject : DynamicMetaObject
+	sealed class RowStoreMetaObject(Expression expression, BindingRestrictions restrictions, object value)
+		: DynamicMetaObject(expression, restrictions, value)
 	{
 		static readonly MethodInfo s_cacheGetValueMethod = typeof(MemberCache).GetMethod(nameof(MemberCache.GetValue), BindingFlags.Instance | BindingFlags.Public);
 		static readonly MethodInfo s_cacheSetValueMethod = typeof(MemberCache).GetMethod(nameof(MemberCache.SetValue), BindingFlags.Instance | BindingFlags.Public);
-
-		public RowStoreMetaObject(Expression expression, BindingRestrictions restrictions) : base(expression, restrictions) { }
-		public RowStoreMetaObject(Expression expression, BindingRestrictions restrictions, object value) : base(expression, restrictions, value) { }
 
 		ResultSetSchema TryGetInitialSchema()
 		{
@@ -85,17 +83,10 @@ namespace SecurityDriven.TinyORM
 		}// GetDynamicMemberNames()
 
 		#region MemberCache
-		sealed class SchemaEntry
+		sealed class SchemaEntry(object schema, int index)
 		{
-			public readonly object Schema;
-			public readonly int Index;
-
-			[MethodImpl(MethodImplOptions.AggressiveInlining)]
-			public SchemaEntry(object schema, int index)
-			{
-				this.Schema = schema;
-				this.Index = index;
-			}//ctor
+			public readonly object Schema = schema;
+			public readonly int Index = index;
 		}// class SchemaEntry
 
 		sealed class MemberCache
@@ -124,6 +115,8 @@ namespace SecurityDriven.TinyORM
 			public object GetValue(RowStore rowStore)
 			{
 				var rowValues = rowStore.RowValues;
+				if (rowValues == null) return RowStore.NotFound;
+
 				int fieldCount = rowValues.Length - 1;
 				object schemaObj = rowValues[fieldCount];
 				var entry = Volatile.Read(ref this.cachedEntry);
@@ -147,6 +140,8 @@ namespace SecurityDriven.TinyORM
 			public object SetValue(RowStore rowStore, object value)
 			{
 				var rowValues = rowStore.RowValues;
+				if (rowValues == null) return ThrowColumnNotFoundException(this.columnName);
+
 				int fieldCount = rowValues.Length - 1;
 				object schemaObj = rowValues[fieldCount];
 				var entry = Volatile.Read(ref this.cachedEntry);
@@ -198,13 +193,13 @@ namespace SecurityDriven.TinyORM
 				var schema = (ResultSetSchema)schemaObj;
 				int index = schema.FieldMap.TryGetValue(this.columnName, out int foundIndex) ? foundIndex : -1;
 
-				if (object.ReferenceEquals(this.seenSchema, schema))
+				if (object.ReferenceEquals(Volatile.Read(ref this.seenSchema), schema))
 				{
 					Volatile.Write(ref this.cachedEntry, new SchemaEntry(schema, index));
 				}
 				else
 				{
-					this.seenSchema = schema;
+					Volatile.Write(ref this.seenSchema, schema);
 				}
 
 				return index;

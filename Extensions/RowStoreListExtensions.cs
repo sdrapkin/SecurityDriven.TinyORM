@@ -204,8 +204,8 @@ namespace SecurityDriven.TinyORM.Extensions
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		static (int ChunkSize, int ChunkCount) ComputeParallelPartition(int count, int minChunkSize, int maxChunks)
 		{
-			int chunkSize = Math.Max(minChunkSize, (count + maxChunks - 1) / maxChunks);
-			int chunkCount = (count + chunkSize - 1) / chunkSize;
+			int chunkSize = Math.Max(minChunkSize, 1 + (count - 1) / maxChunks);
+			int chunkCount = 1 + (count - 1) / chunkSize;
 			return (chunkSize, chunkCount);
 		}// ComputeParallelPartition()
 
@@ -229,17 +229,11 @@ namespace SecurityDriven.TinyORM.Extensions
 			dataTable.BeginLoadData();
 			try
 			{
-				if (list is T[] array)
+				if (list is T[] array || list is List<T>)
 				{
-					for (int i = 0; i < array.Length; ++i)
-					{
-						paramsContainer[0] = array[i];
-						rows.Add(paramsContainer);
-					}//for
-				}
-				else if (list is List<T> concreteList)
-				{
-					ReadOnlySpan<T> span = CollectionsMarshal.AsSpan(concreteList);
+					ReadOnlySpan<T> span = list is T[] arr
+						? arr.AsSpan()
+						: CollectionsMarshal.AsSpan((List<T>)list);
 					for (int i = 0; i < span.Length; ++i)
 					{
 						paramsContainer[0] = span[i];

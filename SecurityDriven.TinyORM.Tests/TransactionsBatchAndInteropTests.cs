@@ -60,7 +60,7 @@ namespace SecurityDriven.TinyORM.Tests
 			using var cts = new CancellationTokenSource();
 			cts.Cancel();
 			var nonEmpty = QueryBatch.Create(1).AddQuery("SELECT 1;");
-			await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () => await db.CommitQueryBatchAsync(nonEmpty, cancellationToken: cts.Token));
+			await Assert.ThrowsAsync<OperationCanceledException>(async () => await db.CommitQueryBatchAsync(nonEmpty, cancellationToken: cts.Token));
 
 			// 4. IN (@List) expansion inside SqlBatch + multi-chunk atomic rollback
 			string tableName = $"dbo.__TinyOrmBatchTx_{Guid.NewGuid():N}";

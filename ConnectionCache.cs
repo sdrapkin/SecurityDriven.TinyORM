@@ -1,5 +1,7 @@
 ﻿using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Data;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
@@ -13,11 +15,6 @@ namespace SecurityDriven.TinyORM
 	{
 		internal static readonly ConcurrentDictionary<Transaction, ConnectionWrapperContainer> transactionConnections =
 			new ConcurrentDictionary<Transaction, ConnectionWrapperContainer>();
-
-		static readonly Func<Transaction, ConnectionWrapperContainer> _getNewConnectionCache =
-			static _ => new ConnectionWrapperContainer();
-
-		static readonly TransactionCompletedEventHandler OnTransactionCompletedAction = OnTransactionCompleted;
 
 		struct LastTransactionCache
 		{
@@ -40,18 +37,18 @@ namespace SecurityDriven.TinyORM
 		public static ConnectionWrapper GetTransactionLinkedConnection(DbContext db, Transaction currentTransaction)
 		{
 			string connectionString = db.connectionString;
-			ConnectionWrapperContainer connectionWrapperContainer;
+			ConnectionWrapperContainer container;
 
 			// Lock-free fast path for both single-connection (common) and multi-connection transactions.
 			// Also avoids locking InternalTransaction via TransactionInformation.Status on cache hits.
 			ref var last = ref t_lastTransaction;
 			if (object.ReferenceEquals(last.Transaction, currentTransaction))
 			{
-				connectionWrapperContainer = last.Container;
+				container = last.Container;
 			}
-			else if (transactionConnections.TryGetValue(currentTransaction, out connectionWrapperContainer))
+			else if (transactionConnections.TryGetValue(currentTransaction, out container))
 			{
-				last.Container = connectionWrapperContainer;
+				last.Container = container;
 				last.Transaction = currentTransaction;
 			}
 			else
@@ -59,12 +56,10 @@ namespace SecurityDriven.TinyORM
 				return GetTransactionLinkedConnectionSlow(db, currentTransaction, connectionString, container: null);
 			}
 
-			var fastWrapper = Volatile.Read(ref connectionWrapperContainer.ConnectionWrapper);
+			var fastWrapper = Volatile.Read(ref container.ConnectionWrapper);
 			if (fastWrapper != null)
 			{
-				string cachedConnectionString = connectionWrapperContainer.ConnectionString;
-				if (object.ReferenceEquals(cachedConnectionString, connectionString)
-					|| string.Equals(cachedConnectionString, connectionString, StringComparison.Ordinal))
+				if (ConnectionStringsEqual(container.ConnectionString, connectionString))
 				{
 					if (fastWrapper.TryIncrementUseCount())
 					{
@@ -73,7 +68,7 @@ namespace SecurityDriven.TinyORM
 				}
 				else
 				{
-					var extraWrapper = TryGetExtraConnection(connectionWrapperContainer, connectionString);
+					var extraWrapper = TryGetExtraConnection(container, connectionString);
 					if (extraWrapper != null)
 					{
 						return extraWrapper;
@@ -81,7 +76,7 @@ namespace SecurityDriven.TinyORM
 				}
 			}
 
-			return GetTransactionLinkedConnectionSlow(db, currentTransaction, connectionString, connectionWrapperContainer);
+			return GetTransactionLinkedConnectionSlow(db, currentTransaction, connectionString, container);
 		}// GetTransactionLinkedConnection()
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
@@ -93,8 +88,7 @@ namespace SecurityDriven.TinyORM
 			for (int i = 0; i < extraConnections.Length; ++i)
 			{
 				ref readonly var entry = ref extraConnections[i];
-				if (object.ReferenceEquals(entry.ConnectionString, connectionString)
-					|| string.Equals(entry.ConnectionString, connectionString, StringComparison.Ordinal))
+				if (ConnectionStringsEqual(entry.ConnectionString, connectionString))
 				{
 					return entry.Wrapper.TryIncrementUseCount() ? entry.Wrapper : null;
 				}
@@ -113,7 +107,6 @@ namespace SecurityDriven.TinyORM
 			container ??= GetOrCreateContainer(currentTransaction);
 
 			ConnectionWrapper wrappedConnection = null;
-			bool subscribeToCompleted = false;
 			bool isCompleted = false;
 
 			lock (container.SyncLock)
@@ -128,7 +121,7 @@ namespace SecurityDriven.TinyORM
 					if (wrappedConnection == null)
 					{
 						wrappedConnection = db.GetNewWrappedConnection();
-						subscribeToCompleted = AddConnectionLocked(container, connectionString, wrappedConnection);
+						AddConnectionLocked(container, connectionString, wrappedConnection);
 					}
 
 					wrappedConnection.IncrementUseCount();
@@ -137,17 +130,8 @@ namespace SecurityDriven.TinyORM
 
 			if (isCompleted)
 			{
-				ref var last = ref t_lastTransaction;
-				if (object.ReferenceEquals(last.Transaction, currentTransaction))
-				{
-					last = default;
-				}
+				ClearLastTransactionIfMatch(container);
 				Throw_TransactionCompletedException(currentTransaction);
-			}
-
-			if (subscribeToCompleted)
-			{
-				SubscribeToTransactionCompleted(currentTransaction, container, wrappedConnection);
 			}
 
 			ref var cached = ref t_lastTransaction;
@@ -167,50 +151,37 @@ namespace SecurityDriven.TinyORM
 			ArgumentNullException.ThrowIfNull(externalConnection);
 
 			string connectionString = db.connectionString;
-			var container = transactionConnections.TryGetValue(currentTransaction, out var existingContainer)
-				? existingContainer
-				: GetOrCreateContainer(currentTransaction);
+			bool isOpen = ValidateExternalConnection(connectionString, externalConnection);
 
-			bool subscribeToCompleted = false;
-			bool isCompleted = false;
+			if (!transactionConnections.TryGetValue(currentTransaction, out var container))
+			{
+				container = GetOrCreateContainer(currentTransaction);
+			}
+
+			bool isCompleted;
+			bool needsEnlist;
 
 			lock (container.SyncLock)
 			{
-				if (container.IsCompleted)
-				{
-					isCompleted = true;
-				}
-				else
-				{
-					var existing = FindConnectionLocked(container, connectionString);
-					if (existing != null)
-					{
-						if (!object.ReferenceEquals(existing.Connection, externalConnection))
-						{
-							Throw_ConnectionAlreadyBoundException();
-						}
-					}
-					else
-					{
-						var wrapper = new ConnectionWrapper(externalConnection, ownsConnection: false);
-						subscribeToCompleted = AddConnectionLocked(container, connectionString, wrapper);
-					}
-				}
+				TryAttachConnectionLocked(container, connectionString, externalConnection, allowDeferredEnlist: isOpen, out isCompleted, out needsEnlist);
 			}// release lock
+
+			if (needsEnlist)
+			{
+				// Enlist outside container.SyncLock to avoid lock-ordering issues with System.Transactions.
+				// Idempotent if already enlisted in currentTransaction; throws if bound to another transaction.
+				externalConnection.EnlistTransaction(currentTransaction);
+
+				lock (container.SyncLock)
+				{
+					TryAttachConnectionLocked(container, connectionString, externalConnection, allowDeferredEnlist: false, out isCompleted, out _);
+				}// release lock
+			}
 
 			if (isCompleted)
 			{
-				ref var last = ref t_lastTransaction;
-				if (object.ReferenceEquals(last.Transaction, currentTransaction))
-				{
-					last = default;
-				}
+				ClearLastTransactionIfMatch(container);
 				Throw_TransactionCompletedException(currentTransaction);
-			}
-
-			if (subscribeToCompleted)
-			{
-				SubscribeToTransactionCompleted(currentTransaction, container, callerOwnedRef: null);
 			}
 
 			ref var cached = ref t_lastTransaction;
@@ -218,15 +189,144 @@ namespace SecurityDriven.TinyORM
 			cached.Transaction = currentTransaction;
 		}// AttachExternalConnection()
 
-		static ConnectionWrapperContainer GetOrCreateContainer(Transaction currentTransaction)
+		static void TryAttachConnectionLocked(
+			ConnectionWrapperContainer container,
+			string connectionString,
+			SqlConnection externalConnection,
+			bool allowDeferredEnlist,
+			out bool isCompleted,
+			out bool needsEnlist)
 		{
-			TransactionStatus status = currentTransaction.TransactionInformation.Status;
-			if (status != TransactionStatus.Active)
+			needsEnlist = false;
+			if (container.IsCompleted)
 			{
-				Throw_TransactionNotActiveException(status);
+				isCompleted = true;
+				return;
 			}
 
-			return transactionConnections.GetOrAdd(key: currentTransaction, valueFactory: _getNewConnectionCache);
+			isCompleted = false;
+			var existing = FindConnectionLocked(container, connectionString);
+			if (existing != null)
+			{
+				if (!object.ReferenceEquals(existing.Connection, externalConnection))
+				{
+					Throw_ConnectionAlreadyBoundException();
+				}
+			}
+			else if (allowDeferredEnlist)
+			{
+				needsEnlist = true;
+			}
+			else
+			{
+				AddConnectionLocked(container, connectionString, new ConnectionWrapper(externalConnection, ownsConnection: false));
+			}
+		}// TryAttachConnectionLocked()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static bool ValidateExternalConnection(string dbConnectionString, SqlConnection externalConnection)
+		{
+			ConnectionState state = externalConnection.State;
+			bool isOpen;
+			string extDatabase;
+
+			if (state == ConnectionState.Open)
+			{
+				isOpen = true;
+				extDatabase = externalConnection.Database;
+			}
+			else if (state == ConnectionState.Closed)
+			{
+				isOpen = false;
+				string extConnStr = externalConnection.ConnectionString;
+				if (string.IsNullOrWhiteSpace(extConnStr))
+				{
+					throw new InvalidOperationException("Cannot attach a closed external SqlConnection with an empty ConnectionString.");
+				}
+
+				var extBuilder = new SqlConnectionStringBuilder(extConnStr);
+				if (!extBuilder.Enlist)
+				{
+					throw new InvalidOperationException("A closed external SqlConnection must have Enlist=true to participate in the ambient transaction.");
+				}
+				extDatabase = extBuilder.InitialCatalog;
+			}
+			else
+			{
+				throw new InvalidOperationException($"Cannot attach an external SqlConnection in state '{state}'. Connection must be Open or Closed.");
+			}
+
+			if (!string.IsNullOrEmpty(extDatabase))
+			{
+				var dbBuilder = new SqlConnectionStringBuilder(dbConnectionString);
+				if (!string.IsNullOrEmpty(dbBuilder.InitialCatalog)
+					&& !string.Equals(dbBuilder.InitialCatalog, extDatabase, StringComparison.OrdinalIgnoreCase))
+				{
+					throw new InvalidOperationException($"External SqlConnection database '{extDatabase}' does not match DbContext database '{dbBuilder.InitialCatalog}'.");
+				}
+			}
+
+			return isOpen;
+		}// ValidateExternalConnection()
+
+		static ConnectionWrapperContainer GetOrCreateContainer(Transaction currentTransaction)
+		{
+			EnsureTransactionActive(currentTransaction);
+
+			var candidate = new ConnectionWrapperContainer();
+			TransactionCompletedEventHandler handler = candidate.OnTransactionCompleted;
+			candidate.CompletionHandler = handler;
+
+			// Subscribe before publishing into transactionConnections so a throw here cannot leak
+			// and no connection can ever be exposed without an active completion handler.
+			try
+			{
+				currentTransaction.TransactionCompleted += handler;
+			}
+			catch (ObjectDisposedException)
+			{
+				Throw_TransactionDisposedException();
+			}
+
+			ConnectionWrapperContainer winner = null;
+			bool alreadyCompleted = false;
+
+			// Serialize GetOrAdd with CleanupContainer via candidate.SyncLock:
+			// - If completion runs first, IsCompleted is true and candidate is never inserted.
+			// - If GetOrAdd runs first, insertion happens-before CleanupContainer's TryRemove.
+			lock (candidate.SyncLock)
+			{
+				if (candidate.IsCompleted)
+				{
+					alreadyCompleted = true;
+				}
+				else
+				{
+					winner = transactionConnections.GetOrAdd(currentTransaction, candidate);
+				}
+			}// release lock
+
+			if (alreadyCompleted)
+			{
+				ClearLastTransactionIfMatch(currentTransaction);
+				Throw_TransactionCompletedException(currentTransaction);
+			}
+
+			if (!object.ReferenceEquals(winner, candidate))
+			{
+				var loserHandler = Interlocked.Exchange(ref candidate.CompletionHandler, null);
+				if (loserHandler != null)
+				{
+					try
+					{
+						currentTransaction.TransactionCompleted -= loserHandler;
+					}
+					catch (ObjectDisposedException) { }
+				}
+				return winner;
+			}
+
+			return candidate;
 		}// GetOrCreateContainer()
 
 		static ConnectionWrapper FindConnectionLocked(ConnectionWrapperContainer container, string connectionString)
@@ -234,8 +334,7 @@ namespace SecurityDriven.TinyORM
 			string primaryCs = container.ConnectionString;
 			if (primaryCs == null) return null;
 
-			if (object.ReferenceEquals(primaryCs, connectionString)
-				|| string.Equals(primaryCs, connectionString, StringComparison.Ordinal))
+			if (ConnectionStringsEqual(primaryCs, connectionString))
 			{
 				Debug.Assert(container.ConnectionWrapper != null);
 				return container.ConnectionWrapper;
@@ -247,8 +346,7 @@ namespace SecurityDriven.TinyORM
 				for (int i = 0; i < extraConnections.Length; ++i)
 				{
 					ref readonly var entry = ref extraConnections[i];
-					if (object.ReferenceEquals(entry.ConnectionString, connectionString)
-						|| string.Equals(entry.ConnectionString, connectionString, StringComparison.Ordinal))
+					if (ConnectionStringsEqual(entry.ConnectionString, connectionString))
 					{
 						return entry.Wrapper;
 					}
@@ -258,13 +356,13 @@ namespace SecurityDriven.TinyORM
 			return null;
 		}// FindConnectionLocked()
 
-		static bool AddConnectionLocked(ConnectionWrapperContainer container, string connectionString, ConnectionWrapper wrapper)
+		static void AddConnectionLocked(ConnectionWrapperContainer container, string connectionString, ConnectionWrapper wrapper)
 		{
 			if (container.ConnectionString == null)
 			{
 				container.ConnectionString = connectionString;
 				Volatile.Write(ref container.ConnectionWrapper, wrapper);
-				return true; // first connection in container -> subscribe to TransactionCompleted
+				return;
 			}
 
 			// Copy-on-write append so readers stay lock-free
@@ -277,35 +375,61 @@ namespace SecurityDriven.TinyORM
 			}
 			newExtraConnections[oldLength] = new ConnectionEntry(connectionString, wrapper);
 			Volatile.Write(ref container.ExtraConnections, newExtraConnections);
-			return false;
 		}// AddConnectionLocked()
 
-		static void SubscribeToTransactionCompleted(Transaction currentTransaction, ConnectionWrapperContainer container, ConnectionWrapper callerOwnedRef)
-		{
-			try
-			{
-				currentTransaction.TransactionCompleted += OnTransactionCompletedAction;
-			}
-			catch
-			{
-				CleanupTransaction(currentTransaction);
-				callerOwnedRef?.Dispose();
-				throw;
-			}
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static bool ConnectionStringsEqual(string a, string b) =>
+			object.ReferenceEquals(a, b) || string.Equals(a, b, StringComparison.Ordinal);
 
-			// If the transaction completed just before subscription, TransactionCompleted
-			// fires synchronously and marks the container completed.
-			if (Volatile.Read(ref container.IsCompleted))
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static void ClearLastTransactionIfMatch(Transaction transaction)
+		{
+			ref var last = ref t_lastTransaction;
+			if (object.ReferenceEquals(last.Transaction, transaction))
 			{
-				callerOwnedRef?.Dispose();
-				Throw_TransactionCompletedException(currentTransaction);
+				last = default;
 			}
-		}// SubscribeToTransactionCompleted()
+		}// ClearLastTransactionIfMatch(Transaction)
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static void ClearLastTransactionIfMatch(ConnectionWrapperContainer container)
+		{
+			ref var last = ref t_lastTransaction;
+			if (object.ReferenceEquals(last.Container, container))
+			{
+				last = default;
+			}
+		}// ClearLastTransactionIfMatch(ConnectionWrapperContainer)
 
 		[DoesNotReturn]
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void Throw_ConnectionAlreadyBoundException() =>
 			throw new InvalidOperationException("A different SqlConnection is already bound to this DbContext in the current ambient transaction.");
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		internal static void EnsureTransactionActive(Transaction transaction)
+		{
+			TransactionStatus status;
+			try
+			{
+				status = transaction.TransactionInformation.Status;
+			}
+			catch (ObjectDisposedException)
+			{
+				Throw_TransactionDisposedException();
+				return;
+			}
+
+			if (status != TransactionStatus.Active)
+			{
+				Throw_TransactionNotActiveException(status);
+			}
+		}// EnsureTransactionActive()
+
+		[DoesNotReturn]
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static void Throw_TransactionDisposedException() =>
+			throw new TransactionException("Ambient transaction has already completed.");
 
 		[DoesNotReturn]
 		[MethodImpl(MethodImplOptions.NoInlining)]
@@ -318,7 +442,8 @@ namespace SecurityDriven.TinyORM
 			}
 			catch (ObjectDisposedException)
 			{
-				throw new TransactionException(nameof(GetTransactionLinkedConnection) + "() called on an already-completed transaction.");
+				Throw_TransactionDisposedException();
+				throw;
 			}
 
 			Throw_TransactionNotActiveException(status);
@@ -329,80 +454,130 @@ namespace SecurityDriven.TinyORM
 		static void Throw_TransactionNotActiveException(TransactionStatus transactionStatus)
 		{
 			if (transactionStatus == TransactionStatus.Aborted)
-				throw new TransactionAbortedException(nameof(GetTransactionLinkedConnection) + "() called on an already-aborted transaction.");
+				throw new TransactionAbortedException("Ambient transaction has already been aborted.");
 
-			throw new TransactionException($"{nameof(GetTransactionLinkedConnection)}() called on a non-active transaction (Status: {transactionStatus}).");
+			throw new TransactionException($"Ambient transaction is no longer active (Status: {transactionStatus}).");
 		}// Throw_TransactionNotActiveException()
-
-		static void OnTransactionCompleted(object sender, TransactionEventArgs e) => CleanupTransaction(e.Transaction);
 
 		internal static void CleanupTransaction(Transaction transaction)
 		{
 			if (transaction == null) return;
 
-			ref var last = ref t_lastTransaction;
-			if (object.ReferenceEquals(last.Transaction, transaction))
+			ClearLastTransactionIfMatch(transaction);
+
+			if (transactionConnections.TryRemove(transaction, out var container))
 			{
-				last = default;
+				CleanupContainer(transaction, container, removeFromCache: false);
 			}
+		}// CleanupTransaction()
 
-			if (transactionConnections.TryRemove(transaction, out var connectionWrapperContainer))
+		static void CleanupContainer(Transaction transaction, ConnectionWrapperContainer container, bool removeFromCache)
+		{
+			ClearLastTransactionIfMatch(container);
+
+			ConnectionWrapper firstWrapper;
+			ConnectionEntry[] extraConnections;
+			bool disposeFirst = false;
+			ulong disposeExtrasMask = 0;
+			bool[] disposeExtrasOverflow = null;
+
+			lock (container.SyncLock)
 			{
-				ConnectionWrapper firstWrapper;
-				ConnectionEntry[] extraConnections;
+				if (container.IsCompleted) return;
 
-				lock (connectionWrapperContainer.SyncLock)
+				firstWrapper = container.ConnectionWrapper;
+				extraConnections = container.ExtraConnections;
+				if (extraConnections != null && extraConnections.Length > 64)
 				{
-					Volatile.Write(ref connectionWrapperContainer.IsCompleted, true);
-					firstWrapper = connectionWrapperContainer.ConnectionWrapper;
-					extraConnections = connectionWrapperContainer.ExtraConnections;
-					Volatile.Write(ref connectionWrapperContainer.ConnectionWrapper, null);
-					Volatile.Write(ref connectionWrapperContainer.ExtraConnections, null);
-				}// release lock
+					disposeExtrasOverflow = new bool[extraConnections.Length];
+				}
+
+				Volatile.Write(ref container.ConnectionWrapper, null);
+				Volatile.Write(ref container.ExtraConnections, null);
 
 				if (firstWrapper != null)
 				{
-					try
-					{
-						firstWrapper.Dispose();
-					}
-					catch { }
+					disposeFirst = firstWrapper.RevokeCacheReference();
 				}
 
 				if (extraConnections != null)
 				{
 					for (int i = 0; i < extraConnections.Length; ++i)
 					{
-						try
+						if (extraConnections[i].Wrapper.RevokeCacheReference())
 						{
-							extraConnections[i].Wrapper.Dispose();
+							if (disposeExtrasOverflow != null)
+								disposeExtrasOverflow[i] = true;
+							else
+								disposeExtrasMask |= 1UL << i;
 						}
-						catch { }
 					}//for
 				}
-			}
-		}// CleanupTransaction()
 
-		internal readonly struct ConnectionEntry
-		{
-			public readonly string ConnectionString;
-			public readonly ConnectionWrapper Wrapper;
+				container.ConnectionString = null;
+				container.IsCompleted = true;
+			}// release lock
 
-			[MethodImpl(MethodImplOptions.AggressiveInlining)]
-			public ConnectionEntry(string connectionString, ConnectionWrapper wrapper)
+			if (removeFromCache && transaction != null)
 			{
-				this.ConnectionString = connectionString;
-				this.Wrapper = wrapper;
-			}//ctor
+				transactionConnections.TryRemove(
+					new KeyValuePair<Transaction, ConnectionWrapperContainer>(transaction, container));
+			}
+
+			var handler = Interlocked.Exchange(ref container.CompletionHandler, null);
+			if (handler != null && transaction != null)
+			{
+				try
+				{
+					transaction.TransactionCompleted -= handler;
+				}
+				catch (ObjectDisposedException) { }
+			}
+
+			if (disposeFirst)
+			{
+				try { firstWrapper.Connection.Dispose(); } catch { }
+			}
+
+			if (disposeExtrasMask != 0)
+			{
+				for (int i = 0; i < extraConnections.Length; ++i)
+				{
+					if ((disposeExtrasMask & (1UL << i)) != 0)
+					{
+						try { extraConnections[i].Wrapper.Connection.Dispose(); } catch { }
+					}
+				}//for
+			}
+			else if (disposeExtrasOverflow != null)
+			{
+				for (int i = 0; i < extraConnections.Length; ++i)
+				{
+					if (disposeExtrasOverflow[i])
+					{
+						try { extraConnections[i].Wrapper.Connection.Dispose(); } catch { }
+					}
+				}//for
+			}
+		}// CleanupContainer()
+
+		internal readonly struct ConnectionEntry(string connectionString, ConnectionWrapper wrapper)
+		{
+			public readonly string ConnectionString = connectionString;
+			public readonly ConnectionWrapper Wrapper = wrapper;
 		}// struct ConnectionEntry
 
 		internal sealed class ConnectionWrapperContainer
 		{
 			public readonly Lock SyncLock = new();
+			public TransactionCompletedEventHandler CompletionHandler;
 			public bool IsCompleted;
 			public string ConnectionString;
 			public ConnectionWrapper ConnectionWrapper;
 			public ConnectionEntry[] ExtraConnections;
+
+			public void OnTransactionCompleted(object sender, TransactionEventArgs e) =>
+				CleanupContainer(e.Transaction ?? sender as Transaction, this, removeFromCache: true);
 		}// class ConnectionWrapperContainer
 	}// class ConnectionCache
 }//ns

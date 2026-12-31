@@ -2,7 +2,6 @@
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
-using System.Globalization;
 using System.Numerics;
 using System.Reflection;
 using System.Reflection.Emit;
@@ -17,6 +16,7 @@ namespace SecurityDriven.TinyORM.Helpers
 	public static class QB
 	{
 		const int AVERAGE_PROPERTY_LENGTH = 14 + 2; // assumed average property length, plus 2 characters for "@" and ("," or "=").
+		const int MAX_SQL_IDENTIFIER_LENGTH = 128;
 		const string PARAM_KEY_PREFIX = "@#";
 		const string DEFAULT_WHERE_ID_SQL = "[Id]=@w@Id";
 		const string DEFAULT_WHERE_ID_PARAM = "@w@Id";
@@ -42,16 +42,18 @@ namespace SecurityDriven.TinyORM.Helpers
 			int propCount = QBPlan<T>.PropertyCount;
 			if (propCount == 0) ThrowNoPropertiesException(typeof(T));
 
+			bool isDefaultTableName = string.IsNullOrEmpty(tableName);
+
 			if (excludedProperties == null)
 			{
-				string sql = (tableName == null)
+				string sql = isDefaultTableName
 					? QBPlan<T>.DefaultInsertSql
 					: string.Concat("INSERT ", tableName, QBPlan<T>.InsertAllSuffixSql);
 
 				return QueryInfo.Create(sql: sql, parameterMap: QBPlan<T>.BuildAllParams(obj, 0));
 			}
 
-			return InsertFiltered(obj, excludedProperties, tableName ?? TypeSqlName<T>.Value);
+			return InsertFiltered(obj, excludedProperties, isDefaultTableName ? TypeSqlName<T>.Value : tableName);
 		}// Insert<T>()
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
@@ -117,15 +119,17 @@ namespace SecurityDriven.TinyORM.Helpers
 			Dictionary<string, (object, Type)> dict = null
 		) where T : class where TParamType : class
 		{
+			bool isDefaultTableName = string.IsNullOrEmpty(tableName);
+
 			if (dict != null)
 			{
-				return UpdateFromDictionary<T, TParamType>(whereSql, whereParam, includedProperties, tableName ?? TypeSqlName<T>.Value, dict);
+				return UpdateFromDictionary<T, TParamType>(whereSql, whereParam, includedProperties, isDefaultTableName ? TypeSqlName<T>.Value : tableName, dict);
 			}
 
 			ArgumentNullException.ThrowIfNull(obj);
 
 			int propCount = QBPlan<T>.PropertyCount;
-			if (propCount == 0) ThrowNoIncludedPropertiesException(nameof(includedProperties));
+			if (propCount == 0) ThrowNoPropertiesException(typeof(T));
 
 			bool useDefaultWhere = string.IsNullOrEmpty(whereSql);
 			if (useDefaultWhere && !QBPlan<T>.HasIdProperty)
@@ -142,22 +146,22 @@ namespace SecurityDriven.TinyORM.Helpers
 				if (useDefaultWhere)
 				{
 					paramDict.Add(DEFAULT_WHERE_ID_PARAM, paramDict[QBPlan<T>.IdParamName]);
-					sql = (tableName == null)
+					sql = isDefaultTableName
 						? QBPlan<T>.DefaultUpdateByIdSql
 						: string.Concat("UPDATE ", tableName, QBPlan<T>.UpdateAllSetByIdSuffixSql);
 				}
 				else
 				{
 					if (whereParam != null) AddWhereParameters(paramDict, whereParam);
-					sql = (tableName == null)
+					sql = isDefaultTableName
 						? string.Concat(QBPlan<T>.DefaultUpdateRawSql, " WHERE ", whereSql)
-						: string.Concat("UPDATE ", tableName, QBPlan<T>.UpdateAllSetSuffixSql, " WHERE ", whereSql);
+						: $"UPDATE {tableName}{QBPlan<T>.UpdateAllSetSuffixSql} WHERE {whereSql}";
 				}
 
 				return QueryInfo.Create(sql: sql, parameterMap: paramDict);
 			}
 
-			return UpdateFiltered(obj, whereSql, whereParam, includedProperties, tableName ?? TypeSqlName<T>.Value, useDefaultWhere);
+			return UpdateFiltered(obj, whereSql, whereParam, includedProperties, isDefaultTableName ? TypeSqlName<T>.Value : tableName, useDefaultWhere);
 		}// Update<T, TParamType>()
 
 		[MethodImpl(MethodImplOptions.NoInlining)]
@@ -244,6 +248,11 @@ namespace SecurityDriven.TinyORM.Helpers
 			}
 
 			int dictCount = dict.Count;
+			if (dictCount == 0)
+			{
+				ThrowNoIncludedPropertiesException(nameof(includedProperties));
+			}
+
 			int extraParamCount = useDefaultWhere ? 1 : GetWhereParamCount(whereParam);
 			var dictNew = new Dictionary<string, (object, Type)>(dictCount + extraParamCount, StringComparer.Ordinal);
 			var sb = StringBuilderCache.Acquire(AVERAGE_PROPERTY_LENGTH * dictCount * 2 + tableName.Length + 32)
@@ -345,7 +354,7 @@ namespace SecurityDriven.TinyORM.Helpers
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		static bool IsValidSqlParameterSuffix(string key)
 		{
-			if (key.Length > 126) return false;
+			if (key.Length > MAX_SQL_IDENTIFIER_LENGTH - PARAM_KEY_PREFIX.Length) return false;
 			for (int i = 0; i < key.Length; ++i)
 			{
 				char c = key[i];
@@ -365,14 +374,26 @@ namespace SecurityDriven.TinyORM.Helpers
 		{
 			for (; ; )
 			{
-				string suffix = string.Concat("__p", fallbackParamIndex++.ToString(CultureInfo.InvariantCulture));
+				string suffix = string.Concat("__p", Util.IntToString(fallbackParamIndex++));
 				string paramName = PARAM_KEY_PREFIX + suffix;
-				if (!sourceDict.ContainsKey(suffix) && !targetDict.ContainsKey(paramName))
+				if (!ContainsKeyIgnoreCase(sourceDict, suffix) && !targetDict.ContainsKey(paramName))
 				{
 					return paramName;
 				}
 			}//for
 		}// GetFallbackDictionaryParamName()
+
+		static bool ContainsKeyIgnoreCase(Dictionary<string, (object, Type)> dict, string candidate)
+		{
+			if (dict.ContainsKey(candidate)) return true;
+			if (object.ReferenceEquals(dict.Comparer, StringComparer.OrdinalIgnoreCase)) return false;
+
+			foreach (string key in dict.Keys)
+			{
+				if (string.Equals(key, candidate, StringComparison.OrdinalIgnoreCase)) return true;
+			}//foreach
+			return false;
+		}// ContainsKeyIgnoreCase()
 		#endregion
 
 		#region Delete<TParamType>()
@@ -410,25 +431,29 @@ namespace SecurityDriven.TinyORM.Helpers
 			if (propCount == 0) ThrowNoPropertiesException(typeof(T));
 
 			var dictParams = QBPlan<T>.BuildAllParams(obj, 0);
+			bool isDefaultTableName = string.IsNullOrEmpty(tableName);
 			bool isDefaultMergeOn = string.IsNullOrEmpty(mergeOnSql);
 
 			if (excludedInsertProperties == null && includedUpdateProperties == null)
 			{
-				string sql = (tableName == null && isDefaultMergeOn)
-					? QBPlan<T>.DefaultUpsertSql
-					: string.Concat(
-						QBPlan<T>.UpsertPrefixSql,
-						tableName ?? TypeSqlName<T>.Value,
-						" WITH (HOLDLOCK) T USING S ON ",
-						isDefaultMergeOn ? DEFAULT_MERGE_ON_SQL : mergeOnSql,
-						QBPlan<T>.UpsertAllSuffixSql);
+				string sql;
+				if (isDefaultTableName && isDefaultMergeOn)
+				{
+					sql = QBPlan<T>.DefaultUpsertSql;
+				}
+				else
+				{
+					string effectiveTableName = isDefaultTableName ? TypeSqlName<T>.Value : tableName;
+					string effectiveMergeOn = isDefaultMergeOn ? DEFAULT_MERGE_ON_SQL : mergeOnSql;
+					sql = $"MERGE {effectiveTableName}{QBPlan<T>.UpsertUsingSql}{effectiveMergeOn}{QBPlan<T>.UpsertAllSuffixSql}";
+				}
 
 				return QueryInfo.Create(sql: sql, parameterMap: dictParams);
 			}
 
 			return UpsertFiltered<T>(
 				dictParams,
-				tableName ?? TypeSqlName<T>.Value,
+				isDefaultTableName ? TypeSqlName<T>.Value : tableName,
 				excludedInsertProperties,
 				includedUpdateProperties,
 				isDefaultMergeOn ? DEFAULT_MERGE_ON_SQL : mergeOnSql);
@@ -503,11 +528,11 @@ namespace SecurityDriven.TinyORM.Helpers
 				ThrowAllPropertiesExcludedException(nameof(excludedInsertProperties));
 			}
 
-			int estimatedLength = QBPlan<T>.UpsertPrefixSql.Length + tableName.Length + mergeOnSql.Length + AVERAGE_PROPERTY_LENGTH * propCount * 4 + 128;
+			int estimatedLength = tableName.Length + QBPlan<T>.UpsertUsingSql.Length + mergeOnSql.Length + AVERAGE_PROPERTY_LENGTH * propCount * 4 + 128;
 			var sb = StringBuilderCache.Acquire(estimatedLength)
-				.Append(QBPlan<T>.UpsertPrefixSql)
+				.Append("MERGE ")
 				.Append(tableName)
-				.Append(" WITH (HOLDLOCK) T USING S ON ")
+				.Append(QBPlan<T>.UpsertUsingSql)
 				.Append(mergeOnSql)
 				.Append("\nWHEN NOT MATCHED THEN\n\tINSERT (");
 
@@ -535,7 +560,7 @@ namespace SecurityDriven.TinyORM.Helpers
 				{
 					AppendMaskedSetAssignments(sb, props, updateMask, updateFlags);
 				}
-				sb.Append(';');
+				sb.Append(";\n");
 			}
 			else
 			{
@@ -888,7 +913,7 @@ namespace SecurityDriven.TinyORM.Helpers
 			public static readonly string UpdateAllSetByIdSuffixSql;
 			public static readonly string DefaultUpdateByIdSql;
 
-			public static readonly string UpsertPrefixSql;
+			public static readonly string UpsertUsingSql;
 			public static readonly string UpsertAllSuffixSql;
 			public static readonly string DefaultUpsertSql;
 
@@ -953,7 +978,7 @@ namespace SecurityDriven.TinyORM.Helpers
 				AllParamsCsv = paramsCsv;
 				AllSetAssignmentsCsv = setCsv;
 
-				InsertAllSuffixSql = string.Concat(" (", colsCsv, ") VALUES (", paramsCsv, ")");
+				InsertAllSuffixSql = $" ({colsCsv}) VALUES ({paramsCsv})";
 				DefaultInsertSql = string.Concat("INSERT ", defaultTableName, InsertAllSuffixSql);
 
 				UpdateAllSetSuffixSql = string.Concat(" SET ", setCsv);
@@ -961,12 +986,9 @@ namespace SecurityDriven.TinyORM.Helpers
 				UpdateAllSetByIdSuffixSql = string.Concat(UpdateAllSetSuffixSql, " WHERE ", DEFAULT_WHERE_ID_SQL);
 				DefaultUpdateByIdSql = string.Concat("UPDATE ", defaultTableName, UpdateAllSetByIdSuffixSql);
 
-				UpsertPrefixSql = string.Concat(";WITH S(", colsCsv, ") AS (SELECT ", paramsCsv, ")\nMERGE ");
-				UpsertAllSuffixSql = string.Concat(
-					"\nWHEN NOT MATCHED THEN\n\tINSERT (", colsCsv, ") VALUES (", paramsCsv,
-					")\nWHEN MATCHED THEN\n\tUPDATE SET ", setCsv, ";");
-				DefaultUpsertSql = string.Concat(
-					UpsertPrefixSql, defaultTableName, " WITH (HOLDLOCK) T USING S ON ", DEFAULT_MERGE_ON_SQL, UpsertAllSuffixSql);
+				UpsertUsingSql = $" WITH (HOLDLOCK) T\nUSING (SELECT {paramsCsv}) AS S({colsCsv}) ON ";
+				UpsertAllSuffixSql = $"\nWHEN NOT MATCHED THEN\n\tINSERT ({colsCsv}) VALUES ({paramsCsv})\nWHEN MATCHED THEN\n\tUPDATE SET {setCsv};\n";
+				DefaultUpsertSql = $"MERGE {defaultTableName}{UpsertUsingSql}{DEFAULT_MERGE_ON_SQL}{UpsertAllSuffixSql}";
 			}//cctor
 		}// class QBPlan<T>
 		#endregion

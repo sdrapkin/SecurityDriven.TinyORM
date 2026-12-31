@@ -5,9 +5,27 @@ using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
+using Microsoft.Data.SqlClient.Server;
 
 namespace SecurityDriven.TinyORM.Extensions
 {
+	/// <summary>
+	/// Pairs a sequence of <see cref="SqlDataRecord"/> rows with its SQL Server table-valued parameter type name.
+	/// </summary>
+	public readonly struct SqlDataRecordTvp
+	{
+		public readonly IEnumerable<SqlDataRecord> Records;
+		public readonly string TypeName;
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public SqlDataRecordTvp(IEnumerable<SqlDataRecord> records, string typeName)
+		{
+			ArgumentException.ThrowIfNullOrEmpty(typeName);
+			this.Records = records;
+			this.TypeName = typeName;
+		}//ctor
+	}// struct SqlDataRecordTvp
+
 	public static class RowStoreListExtensions
 	{
 		const int PARALLEL_TO_OBJECT_THRESHOLD = 4096;
@@ -46,7 +64,10 @@ namespace SecurityDriven.TinyORM.Extensions
 			return newArray;
 		}// ToObjectArray<T>()
 
-		/// <summary>Converts a List of RowStore-objects into an array of T-objects on a best-effort-match basis. Parallelized. Does not throw on any mismatches.</summary>
+		/// <summary>
+		/// Converts a List of RowStore-objects into an array of T-objects on a best-effort-match basis. Parallelized. Does not throw on any mismatches.
+		/// <paramref name="objectFactory"/> must be thread-safe; it may be invoked concurrently on multiple threads for large lists.
+		/// </summary>
 		public static T[] ToObjectArray<T>(this List<RowStore> listOfRowStore, Func<T> objectFactory) where T : class
 		{
 			ArgumentNullException.ThrowIfNull(listOfRowStore);
@@ -130,7 +151,10 @@ namespace SecurityDriven.TinyORM.Extensions
 			return schema.GetRowValuesPlan<T>().GetPopulator();
 		}// ResolvePopulator<T>()
 
-		/// <summary>Converts a List of RowStore into an array of T-objects using a provided object mapper. Parallelized.</summary>
+		/// <summary>
+		/// Converts a List of RowStore into an array of T-objects using a provided object mapper. Parallelized.
+		/// <paramref name="objectMapper"/> must be thread-safe; it may be invoked concurrently on multiple threads for lists of 64 or more rows.
+		/// </summary>
 		public static T[] ToMappedObjectArray<T>(this List<RowStore> listOfRowStore, Func<RowStore, T> objectMapper) where T : class
 		{
 			ArgumentNullException.ThrowIfNull(listOfRowStore);
@@ -238,6 +262,15 @@ namespace SecurityDriven.TinyORM.Extensions
 
 			return dataTable;
 		}// AsTVP<T>()
+
+		/// <summary>
+		/// Wraps a sequence of <see cref="SqlDataRecord"/> rows with its SQL Server table-valued parameter type name.
+		/// Empty or <see langword="null"/> sequences are sent as an empty TVP.
+		/// </summary>
+		[OverloadResolutionPriority(1)]
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public static SqlDataRecordTvp AsTVP(this IEnumerable<SqlDataRecord> records, string tvpName) =>
+			new SqlDataRecordTvp(records, tvpName);
 
 		static class TvpColumnTypeCache<T>
 		{

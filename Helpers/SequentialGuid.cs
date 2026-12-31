@@ -19,7 +19,7 @@ namespace SecurityDriven.TinyORM.Helpers
 
 		// Global epoch (always odd: 1, 3, 5, ...). Zero-initialized thread-local containers (_epoch == 0)
 		// never match until their first successful refill. Read-only in steady state (L1 Shared hit).
-		static volatile int s_epoch = 1;
+		static int s_epoch = 1;
 
 		/// <summary>
 		/// Invalidates all thread-local random buffers (e.g., after a VM snapshot or AWS Lambda SnapStart restore)
@@ -54,9 +54,11 @@ namespace SecurityDriven.TinyORM.Helpers
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public static Guid NewSequentialGuid(DateTime timestampUtc)
 		{
-			ulong ticks = GetValidatedUtcTicks(timestampUtc);
+			if (timestampUtc.Kind == DateTimeKind.Local)
+				ThrowLocalDateTimeNotSupported(nameof(timestampUtc));
+
 			long low64 = NextRandomInt64();
-			ulong high64 = EncodeTimestamp(ticks);
+			ulong high64 = EncodeTimestamp((ulong)timestampUtc.Ticks);
 			return Unsafe.BitCast<Guid128, Guid>(new Guid128(low64, high64));
 		}// NewSequentialGuid(DateTime)
 
@@ -94,8 +96,10 @@ namespace SecurityDriven.TinyORM.Helpers
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public static Guid LowerGuidForDateTimeUtc(DateTime utc)
 		{
-			ulong ticks = GetValidatedUtcTicks(utc);
-			return Unsafe.BitCast<Guid128, Guid>(new Guid128(0L, EncodeTimestamp(ticks)));
+			if (utc.Kind == DateTimeKind.Local)
+				ThrowLocalDateTimeNotSupported(nameof(utc));
+
+			return Unsafe.BitCast<Guid128, Guid>(new Guid128(0L, EncodeTimestamp((ulong)utc.Ticks)));
 		}// LowerGuidForDateTimeUtc()
 
 		/// <summary>
@@ -105,8 +109,10 @@ namespace SecurityDriven.TinyORM.Helpers
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public static Guid UpperGuidForDateTimeUtc(DateTime utc)
 		{
-			ulong ticks = GetValidatedUtcTicks(utc);
-			return Unsafe.BitCast<Guid128, Guid>(new Guid128(-1L, EncodeTimestamp(ticks)));
+			if (utc.Kind == DateTimeKind.Local)
+				ThrowLocalDateTimeNotSupported(nameof(utc));
+
+			return Unsafe.BitCast<Guid128, Guid>(new Guid128(-1L, EncodeTimestamp((ulong)utc.Ticks)));
 		}// UpperGuidForDateTimeUtc()
 #endif
 
@@ -115,7 +121,7 @@ namespace SecurityDriven.TinyORM.Helpers
 		{
 			ref Container container = ref t_container;
 			int idx = container._idx;
-			if (idx == 0 || container._epoch != s_epoch)
+			if (idx == 0 || container._epoch != Volatile.Read(ref s_epoch))
 				return NextRandomInt64Slow(ref container);
 
 			--idx;
@@ -130,7 +136,7 @@ namespace SecurityDriven.TinyORM.Helpers
 		static long NextRandomInt64Slow(ref Container container)
 		{
 			container._idx = 0; // preserve idx == 0 invariant if RandomNumberGenerator.Fill throws
-			int epochSnapshot = s_epoch;
+			int epochSnapshot = Volatile.Read(ref s_epoch);
 			RandomNumberGenerator.Fill(MemoryMarshal.CreateSpan(ref container._buffer._byte0, BUFFER_SIZE_IN_BYTES));
 			container._epoch = epochSnapshot;
 
@@ -156,15 +162,6 @@ namespace SecurityDriven.TinyORM.Helpers
 			ulong value = BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(high64) : high64;
 			return BitOperations.RotateLeft(value, 16);
 		}// DecodeTimestamp()
-
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		static ulong GetValidatedUtcTicks(DateTime timestampUtc)
-		{
-			if (timestampUtc.Kind == DateTimeKind.Local)
-				ThrowLocalDateTimeNotSupported(nameof(timestampUtc));
-
-			return (ulong)timestampUtc.Ticks;
-		}// GetValidatedUtcTicks()
 
 		[DoesNotReturn]
 		[MethodImpl(MethodImplOptions.NoInlining)]
@@ -192,17 +189,10 @@ namespace SecurityDriven.TinyORM.Helpers
 		}// struct Container
 
 		[StructLayout(LayoutKind.Sequential)]
-		readonly struct Guid128
+		readonly struct Guid128(long low64, ulong high64)
 		{
-			public readonly long Low64;
-			public readonly ulong High64;
-
-			[MethodImpl(MethodImplOptions.AggressiveInlining)]
-			public Guid128(long low64, ulong high64)
-			{
-				this.Low64 = low64;
-				this.High64 = high64;
-			}//ctor
+			public readonly long Low64 = low64;
+			public readonly ulong High64 = high64;
 		}// struct Guid128
 	}// class SequentialGuid
 }//ns

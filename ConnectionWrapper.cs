@@ -2,32 +2,35 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading;
-using System.Threading.Tasks;
 using Microsoft.Data.SqlClient;
 
 namespace SecurityDriven.TinyORM
 {
-	internal sealed class ConnectionWrapper : IDisposable, IAsyncDisposable
+	internal sealed class ConnectionWrapper : IDisposable
 	{
+		const int CacheAliveBit = 1;
+		const int CallerRefUnit = 2;
+
 		public readonly SqlConnection Connection;
 		readonly bool ownsConnection;
-		int refCount = 1;
+		int state = CacheAliveBit; // bit 0 = cache ref alive; caller leases add/subtract 2
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public ConnectionWrapper(SqlConnection connection, bool ownsConnection = true)
 		{
-			this.Connection = connection ?? throw new ArgumentNullException(nameof(connection));
+			ArgumentNullException.ThrowIfNull(connection);
+			this.Connection = connection;
 			this.ownsConnection = ownsConnection;
 		}//ctor
 
-		/// <summary>Lock-free fast-path increment. Returns false if the wrapper has already reached zero references.</summary>
+		/// <summary>Lock-free fast-path increment. Returns false once the cache reference has been revoked.</summary>
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public bool TryIncrementUseCount()
 		{
-			int current = this.refCount;
-			while (current > 0)
+			int current = Volatile.Read(ref this.state);
+			while ((uint)current < (uint)int.MaxValue && (current & CacheAliveBit) != 0)
 			{
-				int previous = Interlocked.CompareExchange(ref this.refCount, current + 1, current);
+				int previous = Interlocked.CompareExchange(ref this.state, current + CallerRefUnit, current);
 				if (previous == current)
 				{
 					return true;
@@ -41,37 +44,38 @@ namespace SecurityDriven.TinyORM
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public void IncrementUseCount()
 		{
-			int count = Interlocked.Increment(ref this.refCount);
-			Debug.Assert(count > 1, $"{nameof(ConnectionWrapper)}.{nameof(IncrementUseCount)}() called on a disposed wrapper.");
+			int count = Interlocked.Add(ref this.state, CallerRefUnit);
+			Debug.Assert(count >= CallerRefUnit + CacheAliveBit && (count & CacheAliveBit) != 0,
+				$"{nameof(ConnectionWrapper)}.{nameof(IncrementUseCount)}() called on a revoked or disposed wrapper.");
 		}// IncrementUseCount()
 
-		#region IDisposable / IAsyncDisposable Members
-		/// <summary>Decrements the reference count and, if refcount is 0 and owned, disposes the underlying connection.</summary>
+		/// <summary>
+		/// Wait-free single-use release of the cache reference (call inside container SyncLock).
+		/// Returns true if the caller must dispose <see cref="Connection"/> outside SyncLock.
+		/// </summary>
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public bool RevokeCacheReference()
+		{
+			int count = Interlocked.Decrement(ref this.state);
+			Debug.Assert(count >= 0 && (count & CacheAliveBit) == 0,
+				$"{nameof(ConnectionWrapper)}.{nameof(RevokeCacheReference)}() called more than once.");
+			return count == 0 && this.ownsConnection;
+		}// RevokeCacheReference()
+
+		/// <summary>Decrements the caller reference count and, if no references remain and owned, disposes the underlying connection.</summary>
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public void Dispose()
 		{
-			int count = Interlocked.Decrement(ref this.refCount);
+			int count = Interlocked.Add(ref this.state, -CallerRefUnit);
 			Debug.Assert(count >= 0, $"{nameof(ConnectionWrapper)} was disposed more times than its reference count.");
 			if (count == 0 && this.ownsConnection)
 			{
 				this.Connection.Dispose();
 			}
 		}// Dispose()
-
-		/// <summary>Decrements the reference count and, if refcount is 0 and owned, asynchronously disposes the underlying connection.</summary>
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public ValueTask DisposeAsync()
-		{
-			int count = Interlocked.Decrement(ref this.refCount);
-			Debug.Assert(count >= 0, $"{nameof(ConnectionWrapper)} was disposed more times than its reference count.");
-			return (count == 0 && this.ownsConnection)
-				? this.Connection.DisposeAsync()
-				: default;
-		}// DisposeAsync()
-		#endregion
 	}// class ConnectionWrapper
 
-	internal readonly struct ConnectionLease : IDisposable, IAsyncDisposable
+	internal readonly struct ConnectionLease : IDisposable
 	{
 		public readonly SqlConnection Connection;
 		readonly ConnectionWrapper wrapper;
@@ -96,15 +100,7 @@ namespace SecurityDriven.TinyORM
 			if (this.wrapper != null)
 				this.wrapper.Dispose();
 			else
-				this.Connection.Dispose();
+				this.Connection?.Dispose();
 		}// Dispose()
-
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public ValueTask DisposeAsync()
-		{
-			return this.wrapper != null
-				? this.wrapper.DisposeAsync()
-				: this.Connection.DisposeAsync();
-		}// DisposeAsync()
 	}// struct ConnectionLease
 }//ns

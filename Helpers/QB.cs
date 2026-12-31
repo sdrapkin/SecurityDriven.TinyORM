@@ -1,6 +1,8 @@
 ﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Numerics;
 using System.Reflection;
 using System.Reflection.Emit;
@@ -9,7 +11,6 @@ using System.Text;
 
 namespace SecurityDriven.TinyORM.Helpers
 {
-	using System.Diagnostics.CodeAnalysis;
 	using Utils;
 
 	/// <summary>QueryBuilder.</summary>
@@ -127,7 +128,7 @@ namespace SecurityDriven.TinyORM.Helpers
 			if (propCount == 0) ThrowNoIncludedPropertiesException(nameof(includedProperties));
 
 			bool useDefaultWhere = string.IsNullOrEmpty(whereSql);
-			if (useDefaultWhere && QBPlan<T>.IdPropertyIndex < 0)
+			if (useDefaultWhere && !QBPlan<T>.HasIdProperty)
 			{
 				ThrowMissingIdPropertyException();
 			}
@@ -171,7 +172,7 @@ namespace SecurityDriven.TinyORM.Helpers
 		{
 			var props = QBPropertyPlan<T>.Properties;
 			int propCount = props.Length;
-			int idIndex = QBPlan<T>.IdPropertyIndex;
+			int idIndex = QBPropertyPlan<T>.IdPropertyIndex;
 			int extraParamCount = useDefaultWhere ? 1 : GetWhereParamCount(whereParam);
 
 			var paramDict = new Dictionary<string, (object, Type)>(propCount + extraParamCount, StringComparer.Ordinal);
@@ -249,14 +250,22 @@ namespace SecurityDriven.TinyORM.Helpers
 				.Append("UPDATE ").Append(tableName).Append(" SET ");
 
 			int i = 0;
+			int fallbackParamIndex = 0;
 			foreach (var kvp in dict)
 			{
 				string currentKey = kvp.Key;
 				if (includedProperties != null && !includedProperties(currentKey)) continue;
 
+				if (string.IsNullOrEmpty(currentKey))
+				{
+					StringBuilderCache.Release(sb);
+					ThrowEmptyColumnNameException();
+				}
+
 				if (i++ != 0) sb.Append(',');
-				string paramName = PARAM_KEY_PREFIX + currentKey;
-				sb.Append('[').Append(currentKey).Append("]=").Append(paramName);
+				string paramName = GetDictionaryParamName(currentKey, dict, dictNew, ref fallbackParamIndex);
+				AppendBracketedIdentifier(sb, currentKey);
+				sb.Append('=').Append(paramName);
 				dictNew.Add(paramName, kvp.Value);
 			}//foreach
 
@@ -280,6 +289,90 @@ namespace SecurityDriven.TinyORM.Helpers
 
 			return QueryInfo.Create(sql: StringBuilderCache.GetStringAndRelease(sb), parameterMap: dictNew);
 		}// UpdateFromDictionary<T, TParamType>()
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static void AppendBracketedIdentifier(StringBuilder sb, string identifier)
+		{
+			sb.Append('[');
+			int bracketIdx = identifier.IndexOf(']');
+			if (bracketIdx < 0)
+			{
+				sb.Append(identifier);
+			}
+			else
+			{
+				AppendEscapedBracketContent(sb, identifier, bracketIdx);
+			}
+			sb.Append(']');
+		}// AppendBracketedIdentifier()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static void AppendEscapedBracketContent(StringBuilder sb, string identifier, int firstBracketIdx)
+		{
+			ReadOnlySpan<char> span = identifier.AsSpan();
+			int start = 0;
+			int idx = firstBracketIdx;
+			while (true)
+			{
+				sb.Append(span.Slice(start, idx - start + 1)).Append(']');
+				start = idx + 1;
+				if (start >= span.Length) break;
+				int next = span.Slice(start).IndexOf(']');
+				if (next < 0)
+				{
+					sb.Append(span.Slice(start));
+					break;
+				}
+				idx = start + next;
+			}//while
+		}// AppendEscapedBracketContent()
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static string GetDictionaryParamName(
+			string currentKey,
+			Dictionary<string, (object, Type)> sourceDict,
+			Dictionary<string, (object, Type)> targetDict,
+			ref int fallbackParamIndex)
+		{
+			if (IsValidSqlParameterSuffix(currentKey))
+			{
+				return PARAM_KEY_PREFIX + currentKey;
+			}
+
+			return GetFallbackDictionaryParamName(sourceDict, targetDict, ref fallbackParamIndex);
+		}// GetDictionaryParamName()
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static bool IsValidSqlParameterSuffix(string key)
+		{
+			if (key.Length > 126) return false;
+			for (int i = 0; i < key.Length; ++i)
+			{
+				char c = key[i];
+				if (!(char.IsAsciiLetterOrDigit(c) || c == '_' || c == '$' || c == '#' || c == '@' || (c > 127 && char.IsLetterOrDigit(c))))
+				{
+					return false;
+				}
+			}//for
+			return true;
+		}// IsValidSqlParameterSuffix()
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static string GetFallbackDictionaryParamName(
+			Dictionary<string, (object, Type)> sourceDict,
+			Dictionary<string, (object, Type)> targetDict,
+			ref int fallbackParamIndex)
+		{
+			for (; ; )
+			{
+				string suffix = string.Concat("__p", fallbackParamIndex++.ToString(CultureInfo.InvariantCulture));
+				string paramName = PARAM_KEY_PREFIX + suffix;
+				if (!sourceDict.ContainsKey(suffix) && !targetDict.ContainsKey(paramName))
+				{
+					return paramName;
+				}
+			}//for
+		}// GetFallbackDictionaryParamName()
 		#endregion
 
 		#region Delete<TParamType>()
@@ -442,10 +535,11 @@ namespace SecurityDriven.TinyORM.Helpers
 				{
 					AppendMaskedSetAssignments(sb, props, updateMask, updateFlags);
 				}
+				sb.Append(';');
 			}
 			else
 			{
-				sb.Append(")\n");
+				sb.Append(");\n");
 			}
 
 			return QueryInfo.Create(sql: StringBuilderCache.GetStringAndRelease(sb), parameterMap: dictParams);
@@ -681,6 +775,11 @@ namespace SecurityDriven.TinyORM.Helpers
 
 		[DoesNotReturn]
 		[MethodImpl(MethodImplOptions.NoInlining)]
+		static void ThrowEmptyColumnNameException() =>
+			throw new ArgumentException("Column name in update dictionary cannot be null or empty.", "dict");
+
+		[DoesNotReturn]
+		[MethodImpl(MethodImplOptions.NoInlining)]
 		static void ThrowNoIncludedPropertiesException(string paramName) =>
 			throw new ArgumentException($"{paramName} predicate is false for all property names.", paramName);
 
@@ -729,7 +828,7 @@ namespace SecurityDriven.TinyORM.Helpers
 			public QBProperty(string name, Type propertyType, Func<T, object> getter)
 			{
 				this.Name = name;
-				this.BracketedName = string.Concat("[", name, "]");
+				this.BracketedName = name.AsSqlName();
 				this.ParamName = PARAM_KEY_PREFIX + name;
 				this.SetAssignment = string.Concat(this.BracketedName, "=", this.ParamName);
 				this.PropertyType = propertyType;
@@ -739,28 +838,42 @@ namespace SecurityDriven.TinyORM.Helpers
 
 		static class QBPropertyPlan<T> where T : class
 		{
-			public static readonly QBProperty<T>[] Properties = CreateProperties();
+			public static readonly QBProperty<T>[] Properties;
+			public static readonly int IdPropertyIndex;
 
-			static QBProperty<T>[] CreateProperties()
+			static QBPropertyPlan()
 			{
 				var rawGetters = ReflectionHelper_Shared.GetPropertyGetterArray<T>(typeof(T));
 				int count = rawGetters.Length;
-				if (count == 0) return Array.Empty<QBProperty<T>>();
+				int idIndex = -1;
+
+				if (count == 0)
+				{
+					Properties = Array.Empty<QBProperty<T>>();
+					IdPropertyIndex = -1;
+					return;
+				}
 
 				var result = new QBProperty<T>[count];
 				for (int i = 0; i < count; ++i)
 				{
 					ref readonly var raw = ref rawGetters[i];
+					if (idIndex < 0 && string.Equals(raw.Name, "Id", StringComparison.Ordinal))
+					{
+						idIndex = i;
+					}
 					result[i] = new QBProperty<T>(raw.Name, raw.PropertyType, raw.Getter);
 				}//for
-				return result;
-			}// CreateProperties()
+
+				Properties = result;
+				IdPropertyIndex = idIndex;
+			}//cctor
 		}// class QBPropertyPlan<T>
 
 		static class QBPlan<T> where T : class
 		{
 			public static readonly int PropertyCount;
-			public static readonly int IdPropertyIndex;
+			public static readonly bool HasIdProperty;
 			public static readonly string IdParamName = PARAM_KEY_PREFIX + "Id";
 
 			public static readonly string AllColumnsCsv;
@@ -787,7 +900,7 @@ namespace SecurityDriven.TinyORM.Helpers
 				var props = ReflectionHelper_Shared.GetDistinctProperties(type, forSetter: false);
 				int count = props.Length;
 				PropertyCount = count;
-				IdPropertyIndex = -1;
+				HasIdProperty = false;
 
 				if (count == 0)
 				{
@@ -812,12 +925,12 @@ namespace SecurityDriven.TinyORM.Helpers
 				for (int i = 0; i < count; ++i)
 				{
 					string propName = props[i].Name;
-					if (IdPropertyIndex < 0 && string.Equals(propName, "Id", StringComparison.Ordinal))
+					if (!HasIdProperty && string.Equals(propName, "Id", StringComparison.Ordinal))
 					{
-						IdPropertyIndex = i;
+						HasIdProperty = true;
 					}
 
-					string bracketed = string.Concat("[", propName, "]");
+					string bracketed = propName.AsSqlName();
 					string paramName = PARAM_KEY_PREFIX + propName;
 
 					if (i != 0)
@@ -851,7 +964,7 @@ namespace SecurityDriven.TinyORM.Helpers
 				UpsertPrefixSql = string.Concat(";WITH S(", colsCsv, ") AS (SELECT ", paramsCsv, ")\nMERGE ");
 				UpsertAllSuffixSql = string.Concat(
 					"\nWHEN NOT MATCHED THEN\n\tINSERT (", colsCsv, ") VALUES (", paramsCsv,
-					")\nWHEN MATCHED THEN\n\tUPDATE SET ", setCsv);
+					")\nWHEN MATCHED THEN\n\tUPDATE SET ", setCsv, ";");
 				DefaultUpsertSql = string.Concat(
 					UpsertPrefixSql, defaultTableName, " WITH (HOLDLOCK) T USING S ON ", DEFAULT_MERGE_ON_SQL, UpsertAllSuffixSql);
 			}//cctor

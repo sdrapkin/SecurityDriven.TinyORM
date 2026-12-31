@@ -44,6 +44,9 @@ namespace SecurityDriven.TinyORM.Extensions
 		static readonly Type s_nullableDecimalType = typeof(decimal?);
 		static readonly Type s_dbStringType = typeof(DbString);
 		static readonly Type s_dataTableType = typeof(DataTable);
+		static readonly Type s_sqlDataRecordTvpType = typeof(SqlDataRecordTvp);
+		static readonly Type s_nullableSqlDataRecordTvpType = typeof(SqlDataRecordTvp?);
+		static readonly Type s_iEnumerableSqlDataRecordType = typeof(IEnumerable<SqlDataRecord>);
 		static readonly Type s_sqlJsonType = typeof(SqlJson);
 		static readonly Type s_jsonDocumentType = typeof(JsonDocument);
 		static readonly Type s_sqlXmlType = typeof(SqlXml);
@@ -64,10 +67,15 @@ namespace SecurityDriven.TinyORM.Extensions
 				return CreateTypedNullParameter(parameterName, parameterType);
 			}
 
-			// Check DbString BEFORE ValueType because DbString is a ValueTuple struct
+			// Check DbString and SqlDataRecordTvp BEFORE general switch because both are structs
 			if (parameterValue is DbString dbString)
 			{
 				return CreateDbStringParameter(parameterName, dbString);
+			}
+
+			if (parameterValue is SqlDataRecordTvp tvp)
+			{
+				return CreateSqlDataRecordTvpParameter(parameterName, tvp.Records, tvp.TypeName);
 			}
 
 			switch (parameterValue)
@@ -221,6 +229,107 @@ namespace SecurityDriven.TinyORM.Extensions
 			return new SqlParameter(parameterName, sqlDbType, size) { Value = dataString };
 		}// CreateDbStringParameter()
 
+		static SqlParameter CreateSqlDataRecordTvpParameter(string parameterName, IEnumerable<SqlDataRecord> records, string typeName)
+		{
+			var p = new SqlParameter(parameterName, SqlDbType.Structured)
+			{
+				Value = NormalizeSqlDataRecordsValue(records)
+			};
+
+			if (!string.IsNullOrEmpty(typeName))
+			{
+				p.TypeName = typeName;
+			}
+
+			return p;
+		}// CreateSqlDataRecordTvpParameter()
+
+		static object NormalizeSqlDataRecordsValue(IEnumerable<SqlDataRecord> records)
+		{
+			if (records == null) return null;
+
+			// SqlClient throws on empty IEnumerable<SqlDataRecord>; passing null sends an empty TVP.
+			if (records is ICollection<SqlDataRecord> col)
+				return col.Count == 0 ? null : records;
+
+			if (records is IReadOnlyCollection<SqlDataRecord> roCol)
+				return roCol.Count == 0 ? null : records;
+
+			if (records is ICollection nonGenCol)
+				return nonGenCol.Count == 0 ? null : records;
+
+			// Single-pass lazy sequence: peek the first record without double-enumerating.
+			var enumerator = records.GetEnumerator();
+			if (!enumerator.MoveNext())
+			{
+				enumerator.Dispose();
+				return null;
+			}
+
+			return new PrePeekedSqlDataRecords(enumerator.Current, enumerator);
+		}// NormalizeSqlDataRecordsValue()
+
+		sealed class PrePeekedSqlDataRecords : IEnumerable<SqlDataRecord>
+		{
+			readonly SqlDataRecord first;
+			IEnumerator<SqlDataRecord> enumerator;
+
+			public PrePeekedSqlDataRecords(SqlDataRecord first, IEnumerator<SqlDataRecord> enumerator)
+			{
+				this.first = first;
+				this.enumerator = enumerator;
+			}//ctor
+
+			public IEnumerator<SqlDataRecord> GetEnumerator()
+			{
+				var e = Interlocked.Exchange(ref this.enumerator, null);
+				if (e == null) throw new InvalidOperationException("Single-pass IEnumerable<SqlDataRecord> cannot be enumerated more than once.");
+				return new Enumerator(this.first, e);
+			}// GetEnumerator()
+
+			IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+			sealed class Enumerator : IEnumerator<SqlDataRecord>
+			{
+				readonly SqlDataRecord first;
+				readonly IEnumerator<SqlDataRecord> inner;
+				int state; // 0 = before first, 1 = on first, 2 = advancing inner, 3 = done
+
+				public Enumerator(SqlDataRecord first, IEnumerator<SqlDataRecord> inner)
+				{
+					this.first = first;
+					this.inner = inner;
+				}//ctor
+
+				public SqlDataRecord Current => this.state == 1 ? this.first : this.inner.Current;
+				object IEnumerator.Current => Current;
+
+				public bool MoveNext()
+				{
+					if (this.state == 0)
+					{
+						this.state = 1;
+						return true;
+					}
+
+					if (this.state == 1 || this.state == 2)
+					{
+						if (this.inner.MoveNext())
+						{
+							this.state = 2;
+							return true;
+						}
+						this.state = 3;
+					}
+
+					return false;
+				}// MoveNext()
+
+				public void Reset() => throw new NotSupportedException();
+				public void Dispose() => this.inner.Dispose();
+			}// class Enumerator
+		}// class PrePeekedSqlDataRecords
+
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static SqlParameter CreateTypedNullParameter(string parameterName, Type parameterType)
 		{
@@ -274,6 +383,10 @@ namespace SecurityDriven.TinyORM.Extensions
 			else if (underlying == s_dbStringType)
 			{
 				return new SqlParameter(parameterName, SqlDbType.NVarChar, MAX_UNICODE_STRING_LENGTH) { Value = DBNull.Value };
+			}
+			else if (underlying == s_sqlDataRecordTvpType || s_iEnumerableSqlDataRecordType.IsAssignableFrom(underlying))
+			{
+				return new SqlParameter(parameterName, SqlDbType.Structured) { Value = null };
 			}
 			else if (underlying.IsGenericType && underlying.GetGenericTypeDefinition() == s_sqlVectorOpenType)
 			{
@@ -500,6 +613,21 @@ namespace SecurityDriven.TinyORM.Extensions
 			});
 		}// AddDataTableParameter()
 
+		static void AddSqlDataRecordTvpParameter(SqlParameterCollection parameters, string name, SqlDataRecordTvp value) =>
+			parameters.Add(CreateSqlDataRecordTvpParameter(name, value.Records, value.TypeName));
+
+		static void AddNullableSqlDataRecordTvpParameter(SqlParameterCollection parameters, string name, SqlDataRecordTvp? value)
+		{
+			if (!value.HasValue)
+			{
+				parameters.Add(new SqlParameter(name, SqlDbType.Structured) { Value = null });
+				return;
+			}
+
+			var tvp = value.GetValueOrDefault();
+			parameters.Add(CreateSqlDataRecordTvpParameter(name, tvp.Records, tvp.TypeName));
+		}// AddNullableSqlDataRecordTvpParameter()
+
 		static void AddNullableEnumParameter(SqlParameterCollection parameters, string name, object value, SqlDbType sqlDbType) =>
 			parameters.Add(new SqlParameter(name, sqlDbType) { Value = value ?? DBNull.Value });
 
@@ -529,7 +657,7 @@ namespace SecurityDriven.TinyORM.Extensions
 			{
 				if (value is IEnumerable<SqlDataRecord> sqlDataRecords)
 				{
-					sqlParameterCollection.Add(new SqlParameter(name, SqlDbType.Structured) { Value = sqlDataRecords });
+					sqlParameterCollection.Add(CreateSqlDataRecordTvpParameter(name, sqlDataRecords, typeName: null));
 					return;
 				}
 
@@ -698,6 +826,7 @@ namespace SecurityDriven.TinyORM.Extensions
 			if (propValueEnumerable is int[] intArray)
 			{
 				count = intArray.Length;
+				if (count == 0) elementType = typeof(int);
 				var names = PrepareParamNames(name, count, out inListEntry, out sqlParamName, out expandedPrefix);
 				for (int i = 0; i < count; ++i)
 				{
@@ -708,6 +837,7 @@ namespace SecurityDriven.TinyORM.Extensions
 			{
 				var span = CollectionsMarshal.AsSpan(intList);
 				count = span.Length;
+				if (count == 0) elementType = typeof(int);
 				var names = PrepareParamNames(name, count, out inListEntry, out sqlParamName, out expandedPrefix);
 				for (int i = 0; i < count; ++i)
 				{
@@ -717,6 +847,7 @@ namespace SecurityDriven.TinyORM.Extensions
 			else if (propValueEnumerable is long[] longArray)
 			{
 				count = longArray.Length;
+				if (count == 0) elementType = typeof(long);
 				var names = PrepareParamNames(name, count, out inListEntry, out sqlParamName, out expandedPrefix);
 				for (int i = 0; i < count; ++i)
 				{
@@ -727,6 +858,7 @@ namespace SecurityDriven.TinyORM.Extensions
 			{
 				var span = CollectionsMarshal.AsSpan(longList);
 				count = span.Length;
+				if (count == 0) elementType = typeof(long);
 				var names = PrepareParamNames(name, count, out inListEntry, out sqlParamName, out expandedPrefix);
 				for (int i = 0; i < count; ++i)
 				{
@@ -736,6 +868,7 @@ namespace SecurityDriven.TinyORM.Extensions
 			else if (propValueEnumerable is Guid[] guidArray)
 			{
 				count = guidArray.Length;
+				if (count == 0) elementType = s_guidType;
 				var names = PrepareParamNames(name, count, out inListEntry, out sqlParamName, out expandedPrefix);
 				for (int i = 0; i < count; ++i)
 				{
@@ -746,6 +879,7 @@ namespace SecurityDriven.TinyORM.Extensions
 			{
 				var span = CollectionsMarshal.AsSpan(guidList);
 				count = span.Length;
+				if (count == 0) elementType = s_guidType;
 				var names = PrepareParamNames(name, count, out inListEntry, out sqlParamName, out expandedPrefix);
 				for (int i = 0; i < count; ++i)
 				{
@@ -755,6 +889,7 @@ namespace SecurityDriven.TinyORM.Extensions
 			else if (propValueEnumerable is string[] strArray)
 			{
 				count = strArray.Length;
+				if (count == 0) elementType = s_stringType;
 				var names = PrepareParamNames(name, count, out inListEntry, out sqlParamName, out expandedPrefix);
 				for (int i = 0; i < count; ++i)
 				{
@@ -765,6 +900,7 @@ namespace SecurityDriven.TinyORM.Extensions
 			{
 				var span = CollectionsMarshal.AsSpan(strList);
 				count = span.Length;
+				if (count == 0) elementType = s_stringType;
 				var names = PrepareParamNames(name, count, out inListEntry, out sqlParamName, out expandedPrefix);
 				for (int i = 0; i < count; ++i)
 				{
@@ -802,7 +938,9 @@ namespace SecurityDriven.TinyORM.Extensions
 
 			if (count == 0)
 			{
-				sql = ReplaceParameterNameCached(sql, sqlParamName, count: 0, replacement: "SELECT TOP 0 0");
+				elementType ??= GetEnumerableElementType(enumerableType, propValueEnumerable);
+				string emptySql = GetEmptyInListReplacement(elementType, out int emptyCacheKey);
+				sql = ReplaceParameterNameCached(sql, sqlParamName, count: emptyCacheKey, replacement: emptySql);
 			}
 			else if (inListEntry != null)
 			{
@@ -818,6 +956,34 @@ namespace SecurityDriven.TinyORM.Extensions
 				sql = ReplaceParameterName(sql, sqlParamName, GetParamString(count, expandedPrefix));
 			}
 		}// ExpandEnumerableParameter()
+
+		static string GetEmptyInListReplacement(Type elementType, out int cacheKey)
+		{
+			if (elementType != null)
+			{
+				Type t = Nullable.GetUnderlyingType(elementType) ?? elementType;
+				if (t.IsEnum) t = Enum.GetUnderlyingType(t);
+
+				if (t == typeof(int) || t == s_decimalType) { cacheKey = 0; return "SELECT TOP 0 0"; }
+				if (t == typeof(long)) { cacheKey = -1; return "SELECT TOP 0 CAST(NULL AS bigint)"; }
+				if (t == typeof(short)) { cacheKey = -2; return "SELECT TOP 0 CAST(NULL AS smallint)"; }
+				if (t == typeof(byte)) { cacheKey = -3; return "SELECT TOP 0 CAST(NULL AS tinyint)"; }
+				if (t == typeof(bool)) { cacheKey = -4; return "SELECT TOP 0 CAST(NULL AS bit)"; }
+				if (t == typeof(double)) { cacheKey = -5; return "SELECT TOP 0 CAST(NULL AS float)"; }
+				if (t == typeof(float)) { cacheKey = -6; return "SELECT TOP 0 CAST(NULL AS real)"; }
+				if (t == s_guidType) { cacheKey = -7; return "SELECT TOP 0 CAST(NULL AS uniqueidentifier)"; }
+				if (t == s_stringType || t == s_dbStringType) { cacheKey = -8; return "SELECT TOP 0 CAST(NULL AS nvarchar(1))"; }
+				if (t == s_charType) { cacheKey = -9; return "SELECT TOP 0 CAST(NULL AS nchar(1))"; }
+				if (t == s_dateTimeType) { cacheKey = -10; return "SELECT TOP 0 CAST(NULL AS datetime2)"; }
+				if (t == s_dateTimeOffsetType) { cacheKey = -11; return "SELECT TOP 0 CAST(NULL AS datetimeoffset)"; }
+				if (t == s_dateOnlyType) { cacheKey = -12; return "SELECT TOP 0 CAST(NULL AS date)"; }
+				if (t == s_timeOnlyType || t == s_timeSpanType) { cacheKey = -13; return "SELECT TOP 0 CAST(NULL AS time)"; }
+				if (t == s_byteArrayType) { cacheKey = -14; return "SELECT TOP 0 CAST(NULL AS varbinary(1))"; }
+			}
+
+			cacheKey = 0;
+			return "SELECT TOP 0 0";
+		}// GetEmptyInListReplacement()
 
 		static Type GetEnumerableElementType(Type declaredType, IEnumerable instance)
 		{
@@ -867,35 +1033,122 @@ namespace SecurityDriven.TinyORM.Extensions
 			}
 
 			ReadOnlySpan<char> searchSlice = sqlSpan.Slice(searchStart, searchEnd - searchStart);
-			int relIdx = searchSlice.IndexOf(paramSpan, StringComparison.OrdinalIgnoreCase);
-			if (relIdx < 0) return sql;
+			if (searchSlice.IndexOf(paramSpan, StringComparison.OrdinalIgnoreCase) < 0) return sql;
 
 			System.Text.StringBuilder sb = null;
 			int lastPos = 0;
 			int paramLen = paramSpan.Length;
 			int sliceLen = searchSlice.Length;
+			char firstLower = char.ToLowerInvariant(paramSpan[0]);
+			char firstUpper = char.ToUpperInvariant(paramSpan[0]);
 
-			while (relIdx >= 0)
+			int i = 0;
+			while (i < sliceLen)
 			{
-				int relEnd = relIdx + paramLen;
-				bool validStart = (relIdx == 0) || !IsSqlIdentifierChar(searchSlice[relIdx - 1]);
-				bool validEnd = (relEnd == sliceLen) || !IsSqlIdentifierChar(searchSlice[relEnd]);
+				char c = searchSlice[i];
 
-				if (validStart && validEnd)
+				// Single-quoted string literal ('...' with '' escapes)
+				if (c == '\'')
 				{
-					int absIdx = searchStart + relIdx;
+					++i;
+					while (i < sliceLen)
+					{
+						if (searchSlice[i] == '\'')
+						{
+							if (i + 1 < sliceLen && searchSlice[i + 1] == '\'') { i += 2; continue; }
+							++i;
+							break;
+						}
+						++i;
+					}//while
+					continue;
+				}
+
+				// Bracketed identifier ([...] with ]] escapes)
+				if (c == '[')
+				{
+					++i;
+					while (i < sliceLen)
+					{
+						if (searchSlice[i] == ']')
+						{
+							if (i + 1 < sliceLen && searchSlice[i + 1] == ']') { i += 2; continue; }
+							++i;
+							break;
+						}
+						++i;
+					}//while
+					continue;
+				}
+
+				// Double-quoted identifier ("..." with "" escapes)
+				if (c == '"')
+				{
+					++i;
+					while (i < sliceLen)
+					{
+						if (searchSlice[i] == '"')
+						{
+							if (i + 1 < sliceLen && searchSlice[i + 1] == '"') { i += 2; continue; }
+							++i;
+							break;
+						}
+						++i;
+					}//while
+					continue;
+				}
+
+				// Line comment (-- ... \n)
+				if (c == '-' && i + 1 < sliceLen && searchSlice[i + 1] == '-')
+				{
+					i += 2;
+					while (i < sliceLen && searchSlice[i] != '\n' && searchSlice[i] != '\r')
+					{
+						++i;
+					}//while
+					continue;
+				}
+
+				// Block comment (/* ... */, supporting T-SQL nesting)
+				if (c == '/' && i + 1 < sliceLen && searchSlice[i + 1] == '*')
+				{
+					int depth = 1;
+					i += 2;
+					while (i < sliceLen && depth > 0)
+					{
+						if (searchSlice[i] == '/' && i + 1 < sliceLen && searchSlice[i + 1] == '*')
+						{
+							++depth;
+							i += 2;
+						}
+						else if (searchSlice[i] == '*' && i + 1 < sliceLen && searchSlice[i + 1] == '/')
+						{
+							--depth;
+							i += 2;
+						}
+						else
+						{
+							++i;
+						}
+					}//while
+					continue;
+				}
+
+				if ((c == firstLower || c == firstUpper)
+					&& i + paramLen <= sliceLen
+					&& (i == 0 || !IsSqlIdentifierChar(searchSlice[i - 1]))
+					&& (i + paramLen == sliceLen || !IsSqlIdentifierChar(searchSlice[i + paramLen]))
+					&& searchSlice.Slice(i, paramLen).Equals(paramSpan, StringComparison.OrdinalIgnoreCase))
+				{
+					int absIdx = searchStart + i;
 					sb ??= StringBuilderCache.Acquire(sqlSpan.Length + Math.Max(0, replacement.Length - paramLen));
 					sb.Append(sqlSpan.Slice(lastPos, absIdx - lastPos)).Append(replacement);
 					lastPos = absIdx + paramLen;
-					int nextRel = searchSlice.Slice(relEnd).IndexOf(paramSpan, StringComparison.OrdinalIgnoreCase);
-					relIdx = nextRel >= 0 ? relEnd + nextRel : -1;
+					i += paramLen;
+					continue;
 				}
-				else
-				{
-					int nextSearchStart = relIdx + 1;
-					int nextRel = searchSlice.Slice(nextSearchStart).IndexOf(paramSpan, StringComparison.OrdinalIgnoreCase);
-					relIdx = nextRel >= 0 ? nextSearchStart + nextRel : -1;
-				}
+
+				++i;
 			}//while
 
 			if (sb == null) return sql;
@@ -980,6 +1233,8 @@ namespace SecurityDriven.TinyORM.Extensions
 		static readonly MethodInfo s_addSqlVectorHalf = GetHelper(nameof(AddSqlVectorHalfParameter));
 		static readonly MethodInfo s_addNullableSqlVectorHalf = GetHelper(nameof(AddNullableSqlVectorHalfParameter));
 		static readonly MethodInfo s_addDataTable = GetHelper(nameof(AddDataTableParameter));
+		static readonly MethodInfo s_addSqlDataRecordTvp = GetHelper(nameof(AddSqlDataRecordTvpParameter));
+		static readonly MethodInfo s_addNullableSqlDataRecordTvp = GetHelper(nameof(AddNullableSqlDataRecordTvpParameter));
 		static readonly MethodInfo s_addNullableEnum = GetHelper(nameof(AddNullableEnumParameter));
 		static readonly MethodInfo s_addValueType = GetHelper(nameof(AddValueTypeParameter));
 		static readonly MethodInfo s_addNullableValueType = GetHelper(nameof(AddNullableValueTypeParameter));
@@ -1039,11 +1294,12 @@ namespace SecurityDriven.TinyORM.Extensions
 		static void EmitParameterBindingIL(ILGenerator il, Type paramType, PropertyInfo[] props, bool castArg2FromObject)
 		{
 			LocalBuilder typedLocal = null;
+			bool isValueType = paramType.IsValueType;
 			if (castArg2FromObject)
 			{
 				typedLocal = il.DeclareLocal(paramType);
 				il.Emit(OpCodes.Ldarg_2);
-				il.Emit(OpCodes.Castclass, paramType);
+				il.Emit(isValueType ? OpCodes.Unbox_Any : OpCodes.Castclass, paramType);
 				il.Emit(OpCodes.Stloc, typedLocal);
 			}
 
@@ -1059,7 +1315,7 @@ namespace SecurityDriven.TinyORM.Extensions
 				{
 					il.Emit(OpCodes.Ldarg_1);
 					il.Emit(OpCodes.Ldstr, paramName);
-					EmitLoadParamInstance(il, typedLocal);
+					EmitLoadParamInstance(il, typedLocal, isValueType);
 					ILGen.EmitInstanceCall(il, getMethod, targetKnownNonNull: true);
 					il.Emit(OpCodes.Call, directHelper);
 					continue;
@@ -1072,7 +1328,7 @@ namespace SecurityDriven.TinyORM.Extensions
 					{
 						il.Emit(OpCodes.Ldarg_1);
 						il.Emit(OpCodes.Ldstr, paramName);
-						EmitLoadParamInstance(il, typedLocal);
+						EmitLoadParamInstance(il, typedLocal, isValueType);
 						ILGen.EmitInstanceCall(il, getMethod, targetKnownNonNull: true);
 						il.Emit(OpCodes.Call, enumUnderlyingHelper);
 						continue;
@@ -1090,7 +1346,7 @@ namespace SecurityDriven.TinyORM.Extensions
 						{
 							il.Emit(OpCodes.Ldarg_1);
 							il.Emit(OpCodes.Ldstr, paramName);
-							EmitLoadParamInstance(il, typedLocal);
+							EmitLoadParamInstance(il, typedLocal, isValueType);
 							ILGen.EmitInstanceCall(il, getMethod, targetKnownNonNull: true);
 							il.Emit(OpCodes.Box, propType);
 							il.Emit(OpCodes.Call, s_addValueType);
@@ -1101,7 +1357,7 @@ namespace SecurityDriven.TinyORM.Extensions
 					{
 						il.Emit(OpCodes.Ldarg_1);
 						il.Emit(OpCodes.Ldstr, paramName);
-						EmitLoadParamInstance(il, typedLocal);
+						EmitLoadParamInstance(il, typedLocal, isValueType);
 						ILGen.EmitInstanceCall(il, getMethod, targetKnownNonNull: true);
 						il.Emit(OpCodes.Box, propType);
 						ILGen.EmitLdcI4(il, (int)enumSqlDbType);
@@ -1112,7 +1368,7 @@ namespace SecurityDriven.TinyORM.Extensions
 					{
 						il.Emit(OpCodes.Ldarg_1);
 						il.Emit(OpCodes.Ldstr, paramName);
-						EmitLoadParamInstance(il, typedLocal);
+						EmitLoadParamInstance(il, typedLocal, isValueType);
 						ILGen.EmitInstanceCall(il, getMethod, targetKnownNonNull: true);
 						il.Emit(OpCodes.Box, propType);
 						ILGen.EmitLdcI4(il, (int)unsignedDbType);
@@ -1125,7 +1381,7 @@ namespace SecurityDriven.TinyORM.Extensions
 				il.Emit(OpCodes.Ldarg_0);
 				il.Emit(OpCodes.Ldarg_1);
 				il.Emit(OpCodes.Ldstr, paramName);
-				EmitLoadParamInstance(il, typedLocal);
+				EmitLoadParamInstance(il, typedLocal, isValueType);
 				ILGen.EmitInstanceCall(il, getMethod, targetKnownNonNull: true);
 				if (propType.IsValueType)
 				{
@@ -1140,10 +1396,10 @@ namespace SecurityDriven.TinyORM.Extensions
 		}// EmitParameterBindingIL()
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		static void EmitLoadParamInstance(ILGenerator il, LocalBuilder typedLocal)
+		static void EmitLoadParamInstance(ILGenerator il, LocalBuilder typedLocal, bool isValueType)
 		{
 			if (typedLocal != null)
-				il.Emit(OpCodes.Ldloc, typedLocal);
+				il.Emit(isValueType ? OpCodes.Ldloca : OpCodes.Ldloc, typedLocal);
 			else
 				il.Emit(OpCodes.Ldarg_2);
 		}// EmitLoadParamInstance()
@@ -1193,6 +1449,8 @@ namespace SecurityDriven.TinyORM.Extensions
 			if (propType == s_sqlVectorHalfType) return s_addSqlVectorHalf;
 			if (propType == s_nullableSqlVectorHalfType) return s_addNullableSqlVectorHalf;
 			if (propType == s_dataTableType) return s_addDataTable;
+			if (propType == s_sqlDataRecordTvpType) return s_addSqlDataRecordTvp;
+			if (propType == s_nullableSqlDataRecordTvpType) return s_addNullableSqlDataRecordTvp;
 			return null;
 		}// GetDirectParameterHelper()
 

@@ -1,11 +1,11 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace SecurityDriven.TinyORM
 {
-	using System.Diagnostics.CodeAnalysis;
 	using Utils;
 	using NameValueTypeTuple = ValueTuple<string, Dictionary<string, (object, Type)>>;
 
@@ -70,7 +70,9 @@ namespace SecurityDriven.TinyORM
 		public QueryBatch AddQuery(QueryInfo queryInfo)
 		{
 			ArgumentNullException.ThrowIfNull(queryInfo);
-			this.queryList.Add(new NameValueTypeTuple(queryInfo.SQL, queryInfo.GetParameterMapOrNull()));
+			string sql = queryInfo.SQL;
+			ArgumentNullException.ThrowIfNull(sql);
+			this.queryList.Add(new NameValueTypeTuple(sql, queryInfo.GetParameterMapOrNull()));
 			return this;
 		}// AddQuery() - QueryInfo
 
@@ -105,20 +107,23 @@ namespace SecurityDriven.TinyORM
 				int listCount = readOnlyList.Count;
 				if (listCount == 0) return this;
 
-				int totalToAdd = 0;
+				int originalCount = this.queryList.Count;
+				long totalToAdd = 0;
 				for (int i = 0; i < listCount; ++i)
 				{
 					var batch = readOnlyList[i];
 					if (batch == null) ThrowArgumentNullException(nameof(queryBatchList));
-					totalToAdd += batch.queryList.Count;
+					totalToAdd += object.ReferenceEquals(batch, this) ? originalCount : batch.queryList.Count;
 				}//for
 
 				if (totalToAdd == 0) return this;
-				this.queryList.EnsureCapacity(this.queryList.Count + totalToAdd);
+				this.queryList.EnsureCapacity(checked((int)(originalCount + totalToAdd)));
 
 				for (int i = 0; i < listCount; ++i)
 				{
-					var source = CollectionsMarshal.AsSpan(readOnlyList[i].queryList);
+					var batch = readOnlyList[i];
+					var source = CollectionsMarshal.AsSpan(batch.queryList);
+					if (object.ReferenceEquals(batch, this)) source = source.Slice(0, originalCount);
 					if (!source.IsEmpty)
 					{
 						this.queryList.AddRange(source);
@@ -128,9 +133,16 @@ namespace SecurityDriven.TinyORM
 				return this;
 			}
 
+			int initialCount = this.queryList.Count;
 			foreach (var batch in queryBatchList)
 			{
-				this.Append(batch);
+				if (batch == null) ThrowArgumentNullException(nameof(queryBatchList));
+				var source = CollectionsMarshal.AsSpan(batch.queryList);
+				if (object.ReferenceEquals(batch, this)) source = source.Slice(0, initialCount);
+				if (!source.IsEmpty)
+				{
+					this.queryList.AddRange(source);
+				}
 			}//foreach
 
 			return this;
@@ -140,20 +152,23 @@ namespace SecurityDriven.TinyORM
 		{
 			if (batches.IsEmpty) return this;
 
-			int totalToAdd = 0;
+			int originalCount = this.queryList.Count;
+			long totalToAdd = 0;
 			for (int i = 0; i < batches.Length; ++i)
 			{
 				var batch = batches[i];
 				if (batch == null) ThrowArgumentNullException("queryBatchList");
-				totalToAdd += batch.queryList.Count;
+				totalToAdd += object.ReferenceEquals(batch, this) ? originalCount : batch.queryList.Count;
 			}//for
 
 			if (totalToAdd == 0) return this;
-			this.queryList.EnsureCapacity(this.queryList.Count + totalToAdd);
+			this.queryList.EnsureCapacity(checked((int)(originalCount + totalToAdd)));
 
 			for (int i = 0; i < batches.Length; ++i)
 			{
-				var source = CollectionsMarshal.AsSpan(batches[i].queryList);
+				var batch = batches[i];
+				var source = CollectionsMarshal.AsSpan(batch.queryList);
+				if (object.ReferenceEquals(batch, this)) source = source.Slice(0, originalCount);
 				if (!source.IsEmpty)
 				{
 					this.queryList.AddRange(source);

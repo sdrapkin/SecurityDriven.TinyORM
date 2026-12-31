@@ -16,13 +16,13 @@ namespace SecurityDriven.TinyORM
 		static readonly Dictionary<string, int> s_emptyNameToIndex = new Dictionary<string, int>(0, StringComparer.Ordinal);
 		static readonly Snapshot s_empty = new Snapshot(Array.Empty<string>(), Array.Empty<object>(), s_emptyNameToIndex);
 
-		static readonly Type s_stringType = typeof(string);
-		static readonly Type s_dbNullType = typeof(DBNull);
-		static readonly MethodInfo s_normalizeDbNullMethod = typeof(Snapshot).GetMethod(nameof(NormalizeDbNull), BindingFlags.Static | BindingFlags.NonPublic);
 		static readonly MethodInfo s_objectEqualsMethod = ILGen.ObjectType.GetMethod(nameof(object.Equals), BindingFlags.Static | BindingFlags.Public, null, [ILGen.ObjectType, ILGen.ObjectType], null);
-		static readonly MethodInfo s_stringEqualsMethod = s_stringType.GetMethod(nameof(string.Equals), BindingFlags.Static | BindingFlags.Public, null, [s_stringType, s_stringType], null);
-		static readonly MethodInfo s_equalsBoxedValueMethod = typeof(Snapshot).GetMethod(nameof(EqualsBoxedValue), BindingFlags.Static | BindingFlags.NonPublic);
-		static readonly MethodInfo s_equalsBoxedNullableMethod = typeof(Snapshot).GetMethod(nameof(EqualsBoxedNullable), BindingFlags.Static | BindingFlags.NonPublic);
+		static readonly MethodInfo s_stringEqualsMethod = typeof(string).GetMethod(nameof(string.Equals), BindingFlags.Static | BindingFlags.Public, null, [typeof(string), typeof(string)], null);
+		static readonly MethodInfo s_normalizeDbNullMethod = GetHelper(nameof(NormalizeDbNull));
+		static readonly MethodInfo s_valuesEqualMethod = GetHelper(nameof(ValuesEqual));
+		static readonly MethodInfo s_equalsByteArraysMethod = GetHelper(nameof(EqualsByteArrays));
+		static readonly MethodInfo s_equalsBoxedValueMethod = GetHelper(nameof(EqualsBoxedValue));
+		static readonly MethodInfo s_equalsBoxedNullableMethod = GetHelper(nameof(EqualsBoxedNullable));
 		static readonly MethodInfo s_diffCollectorAddMethod = typeof(DiffCollector).GetMethod(nameof(DiffCollector.Add), BindingFlags.Instance | BindingFlags.Public);
 
 		static readonly ConcurrentDictionary<Type, RuntimeSnapshotPlan> s_runtimePlans = new(Util.FastTypeComparer.Instance);
@@ -33,6 +33,8 @@ namespace SecurityDriven.TinyORM
 		readonly string[] names;
 		readonly object[] values;
 		readonly Dictionary<string, int> nameToIndex;
+
+		static MethodInfo GetHelper(string name) => typeof(Snapshot).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic);
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		Snapshot(string[] names, object[] values, Dictionary<string, int> nameToIndex)
@@ -58,7 +60,7 @@ namespace SecurityDriven.TinyORM
 			if (fieldMap.Count == fieldCount)
 			{
 				var snapshotValues = new object[fieldCount];
-				if ((uint)snapshotValues.Length > (uint)rowValues.Length) ThrowIndexOutOfRangeException();
+				if ((uint)snapshotValues.Length >= (uint)rowValues.Length) ThrowIndexOutOfRangeException();
 
 				for (int i = 0; i < snapshotValues.Length; ++i)
 				{
@@ -143,7 +145,7 @@ namespace SecurityDriven.TinyORM
 				{
 					for (int i = 0; i < thisValues.Length; ++i)
 					{
-						if (!object.Equals(thisValues[i], otherValues[i]))
+						if (!ValuesEqual(thisValues[i], otherValues[i]))
 						{
 							diff.Add(sharedNames[i]);
 						}
@@ -153,32 +155,16 @@ namespace SecurityDriven.TinyORM
 			}
 
 			// Iterate the smaller snapshot and probe the larger snapshot's index map
-			string[] smallNames;
-			object[] smallValues;
-			Dictionary<string, int> largeMap;
-			object[] largeValues;
-
-			if (thisValues.Length <= otherValues.Length)
-			{
-				smallNames = this.names;
-				smallValues = thisValues;
-				largeMap = snapshot.nameToIndex;
-				largeValues = otherValues;
-			}
-			else
-			{
-				smallNames = snapshot.names;
-				smallValues = otherValues;
-				largeMap = this.nameToIndex;
-				largeValues = thisValues;
-			}
+			var (smallNames, smallValues, largeMap, largeValues) = thisValues.Length <= otherValues.Length
+				? (this.names, thisValues, snapshot.nameToIndex, otherValues)
+				: (snapshot.names, otherValues, this.nameToIndex, thisValues);
 
 			if (smallNames.Length == smallValues.Length)
 			{
 				for (int i = 0; i < smallNames.Length; ++i)
 				{
 					string key = smallNames[i];
-					if (largeMap.TryGetValue(key, out int otherIndex) && !object.Equals(smallValues[i], largeValues[otherIndex]))
+					if (largeMap.TryGetValue(key, out int otherIndex) && !ValuesEqual(smallValues[i], largeValues[otherIndex]))
 					{
 						diff.Add(key);
 					}
@@ -208,7 +194,7 @@ namespace SecurityDriven.TinyORM
 						var val = rowValues[i];
 						if (object.ReferenceEquals(val, DBNull.Value)) val = null;
 
-						if (!object.Equals(val, thisValues[i]))
+						if (!ValuesEqual(val, thisValues[i]))
 						{
 							diff.Add(sharedNames[i]);
 						}
@@ -231,7 +217,7 @@ namespace SecurityDriven.TinyORM
 							var val = rowValues[colIndex];
 							if (object.ReferenceEquals(val, DBNull.Value)) val = null;
 
-							if (!object.Equals(val, thisValues[i]))
+							if (!ValuesEqual(val, thisValues[i]))
 							{
 								diff.Add(key);
 							}
@@ -249,7 +235,7 @@ namespace SecurityDriven.TinyORM
 					var val = rowValues[kvp.Value];
 					if (object.ReferenceEquals(val, DBNull.Value)) val = null;
 
-					if (!object.Equals(val, thisValues[thisIndex]))
+					if (!ValuesEqual(val, thisValues[thisIndex]))
 					{
 						diff.Add(kvp.Key);
 					}
@@ -344,7 +330,7 @@ namespace SecurityDriven.TinyORM
 					var val = g.Getter(obj);
 					if (object.ReferenceEquals(val, DBNull.Value)) val = null;
 
-					if (!object.Equals(val, thisValues[thisIndex]))
+					if (!ValuesEqual(val, thisValues[thisIndex]))
 					{
 						diff.Add(g.Name);
 					}
@@ -361,6 +347,17 @@ namespace SecurityDriven.TinyORM
 		static object NormalizeDbNull(object value) => object.ReferenceEquals(value, DBNull.Value) ? null : value;
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static bool ValuesEqual(object a, object b)
+		{
+			if (object.Equals(a, b)) return true;
+			return a is byte[] ba && b is byte[] bb && ba.AsSpan().SequenceEqual(bb);
+		}// ValuesEqual()
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static bool EqualsByteArrays(byte[] a, byte[] b) =>
+			object.ReferenceEquals(a, b) || (a != null && b != null && a.AsSpan().SequenceEqual(b));
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		static bool EqualsBoxedValue<TValue>(object snapshotValue, TValue currentValue) where TValue : struct =>
 			snapshotValue is TValue prev && EqualityComparer<TValue>.Default.Equals(prev, currentValue);
 
@@ -371,8 +368,45 @@ namespace SecurityDriven.TinyORM
 			return snapshotValue is TValue prev && EqualityComparer<TValue>.Default.Equals(prev, currentValue.GetValueOrDefault());
 		}// EqualsBoxedNullable<TValue>()
 
-		#region SnapshotPlan<T> & RuntimeSnapshotPlan
+		#region TypeSchema, SnapshotPlan<T> & RuntimeSnapshotPlan
 		delegate void DiffSameSchemaDelegate<T>(T obj, object[] snapshotValues, ref DiffCollector diff) where T : class;
+
+		sealed class TypeSchema
+		{
+			static readonly ConcurrentDictionary<Type, TypeSchema> s_cache = new(Util.FastTypeComparer.Instance);
+			static readonly Func<Type, TypeSchema> s_factory = static t => new TypeSchema(t);
+
+			public readonly PropertyInfo[] Properties;
+			public readonly string[] Names;
+			public readonly Dictionary<string, int> NameToIndex;
+
+			public static TypeSchema Get(Type type) => s_cache.GetOrAdd(type, s_factory);
+
+			TypeSchema(Type type)
+			{
+				var props = ReflectionHelper_Shared.GetDistinctProperties(type, forSetter: false);
+				this.Properties = props;
+				int count = props.Length;
+				if (count == 0)
+				{
+					this.Names = Array.Empty<string>();
+					this.NameToIndex = s_emptyNameToIndex;
+					return;
+				}
+
+				var names = new string[count];
+				var nameToIndex = new Dictionary<string, int>(count, StringComparer.Ordinal);
+				for (int i = 0; i < count; ++i)
+				{
+					string name = props[i].Name;
+					names[i] = name;
+					nameToIndex.Add(name, i);
+				}//for
+
+				this.Names = names;
+				this.NameToIndex = nameToIndex;
+			}//ctor
+		}// class TypeSchema
 
 		static class SnapshotPlan<T> where T : class
 		{
@@ -394,30 +428,19 @@ namespace SecurityDriven.TinyORM
 			static SnapshotPlan()
 			{
 				var type = typeof(T);
-				var props = ReflectionHelper_Shared.GetDistinctProperties(type, forSetter: false);
-				int count = props.Length;
-				if (count == 0)
+				var schema = TypeSchema.Get(type);
+				Names = schema.Names;
+				NameToIndex = schema.NameToIndex;
+
+				if (schema.Properties.Length == 0)
 				{
-					Names = Array.Empty<string>();
-					NameToIndex = s_emptyNameToIndex;
 					CaptureValues = static _ => Array.Empty<object>();
 					DiffSameSchema = static (T _, object[] _, ref DiffCollector _) => { };
 					return;
 				}
 
-				var names = new string[count];
-				var nameToIndex = new Dictionary<string, int>(count, StringComparer.Ordinal);
-				for (int i = 0; i < count; ++i)
-				{
-					string name = props[i].Name;
-					names[i] = name;
-					nameToIndex.Add(name, i);
-				}//for
-
-				Names = names;
-				NameToIndex = nameToIndex;
-				CaptureValues = EmitCaptureValues<T>(type, props, castArg0FromObject: false);
-				DiffSameSchema = EmitDiffSameSchema<T>(type, props, castArg0FromObject: false);
+				CaptureValues = EmitCaptureValues<T>(type, schema.Properties, castArg0FromObject: false);
+				DiffSameSchema = EmitDiffSameSchema<T>(type, schema.Properties, castArg0FromObject: false);
 			}//cctor
 		}// class SnapshotPlan<T>
 
@@ -442,30 +465,19 @@ namespace SecurityDriven.TinyORM
 			public RuntimeSnapshotPlan(Type runtimeType)
 			{
 				this.RuntimeType = runtimeType;
-				var props = ReflectionHelper_Shared.GetDistinctProperties(runtimeType, forSetter: false);
-				int count = props.Length;
-				if (count == 0)
+				var schema = TypeSchema.Get(runtimeType);
+				this.Names = schema.Names;
+				this.NameToIndex = schema.NameToIndex;
+
+				if (schema.Properties.Length == 0)
 				{
-					this.Names = Array.Empty<string>();
-					this.NameToIndex = s_emptyNameToIndex;
 					this.CaptureValues = static _ => Array.Empty<object>();
 					this.DiffSameSchema = static (object _, object[] _, ref DiffCollector _) => { };
 					return;
 				}
 
-				var names = new string[count];
-				var nameToIndex = new Dictionary<string, int>(count, StringComparer.Ordinal);
-				for (int i = 0; i < count; ++i)
-				{
-					string name = props[i].Name;
-					names[i] = name;
-					nameToIndex.Add(name, i);
-				}//for
-
-				this.Names = names;
-				this.NameToIndex = nameToIndex;
-				this.CaptureValues = EmitCaptureValues<object>(runtimeType, props, castArg0FromObject: true);
-				this.DiffSameSchema = EmitDiffSameSchema<object>(runtimeType, props, castArg0FromObject: true);
+				this.CaptureValues = EmitCaptureValues<object>(runtimeType, schema.Properties, castArg0FromObject: true);
+				this.DiffSameSchema = EmitDiffSameSchema<object>(runtimeType, schema.Properties, castArg0FromObject: true);
 			}//ctor
 		}// class RuntimeSnapshotPlan
 
@@ -514,7 +526,7 @@ namespace SecurityDriven.TinyORM
 				{
 					il.Emit(OpCodes.Box, propType);
 				}
-				else if (propType == ILGen.ObjectType || propType == s_dbNullType)
+				else if (propType.IsAssignableFrom(typeof(DBNull)))
 				{
 					il.Emit(OpCodes.Call, s_normalizeDbNullMethod);
 				}
@@ -569,9 +581,13 @@ namespace SecurityDriven.TinyORM
 				ILGen.EmitLdcI4(il, i);
 				il.Emit(OpCodes.Ldelem_Ref);
 
-				if (propType == s_stringType)
+				if (propType == typeof(string))
 				{
-					il.Emit(OpCodes.Castclass, s_stringType);
+					il.Emit(OpCodes.Castclass, typeof(string));
+				}
+				else if (propType == typeof(byte[]))
+				{
+					il.Emit(OpCodes.Castclass, typeof(byte[]));
 				}
 
 				if (typedLocal != null)
@@ -580,9 +596,13 @@ namespace SecurityDriven.TinyORM
 					il.Emit(OpCodes.Ldarg_0);
 				ILGen.EmitInstanceCall(il, getMethod, targetKnownNonNull: true);
 
-				if (propType == s_stringType)
+				if (propType == typeof(string))
 				{
 					il.Emit(OpCodes.Call, s_stringEqualsMethod);
+				}
+				else if (propType == typeof(byte[]))
+				{
+					il.Emit(OpCodes.Call, s_equalsByteArraysMethod);
 				}
 				else if (propType.IsValueType)
 				{
@@ -598,11 +618,11 @@ namespace SecurityDriven.TinyORM
 				}
 				else
 				{
-					if (propType == ILGen.ObjectType || propType == s_dbNullType)
+					if (propType.IsAssignableFrom(typeof(DBNull)))
 					{
 						il.Emit(OpCodes.Call, s_normalizeDbNullMethod);
 					}
-					il.Emit(OpCodes.Call, s_objectEqualsMethod);
+					il.Emit(OpCodes.Call, propType.IsAssignableFrom(typeof(byte[])) ? s_valuesEqualMethod : s_objectEqualsMethod);
 				}
 
 				var equalLabel = il.DefineLabel();
@@ -641,10 +661,8 @@ namespace SecurityDriven.TinyORM
 				case 1: il.Emit(OpCodes.Ldloc_1); break;
 				case 2: il.Emit(OpCodes.Ldloc_2); break;
 				case 3: il.Emit(OpCodes.Ldloc_3); break;
-				default:
-					if (idx <= 255) il.Emit(OpCodes.Ldloc_S, (byte)idx);
-					else il.Emit(OpCodes.Ldloc, local);
-					break;
+				case <= 255: il.Emit(OpCodes.Ldloc_S, (byte)idx); break;
+				default: il.Emit(OpCodes.Ldloc, local); break;
 			}
 		}// EmitLdloc()
 
@@ -657,10 +675,8 @@ namespace SecurityDriven.TinyORM
 				case 1: il.Emit(OpCodes.Stloc_1); break;
 				case 2: il.Emit(OpCodes.Stloc_2); break;
 				case 3: il.Emit(OpCodes.Stloc_3); break;
-				default:
-					if (idx <= 255) il.Emit(OpCodes.Stloc_S, (byte)idx);
-					else il.Emit(OpCodes.Stloc, local);
-					break;
+				case <= 255: il.Emit(OpCodes.Stloc_S, (byte)idx); break;
+				default: il.Emit(OpCodes.Stloc, local); break;
 			}
 		}// EmitStloc()
 		#endregion
@@ -701,7 +717,7 @@ namespace SecurityDriven.TinyORM
 					this.diffSet = new HashSet<string>(4, StringComparer.Ordinal) { this.diff0, this.diff1 };
 				}
 				this.diffSet.Add(key);
-				this.count = this.diffSet.Count;
+				this.count = 3;
 			}// AddToSet()
 
 			[MethodImpl(MethodImplOptions.AggressiveInlining)]
